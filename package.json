@@ -1,0 +1,7 @@
+{
+  "name": "linkdrop-files",
+  "version": "1.0.0",
+  "description": "LinkDrop Files — partage de fichiers, version indépendante (frontend + backend Node)",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=22" }
+}

@@ -1,25 +1,32 @@
-# LinkDrop Files — source reconstruit
+# LinkDrop Files — projet indépendant
 
-Le vrai code source de https://leakdrop.base44.app/ n'est **pas public** : le site ne déploie que la build minifiée (pas de source maps), et le projet vit dans l'éditeur Base44 de son auteur.
+Application de partage de fichiers (envoi, liens de téléchargement, mot de passe, expiration, chat public, AI Studio, hébergement de sites).
 
-Ce dossier contient la meilleure reconstruction possible : les 102 fichiers JS du site **dé-minifiés** avec `webcrack` (formatage, désobfuscation, modules recassés), organisés en arborescence source.
+Projet **autonome** : aucun lien vers Base44 — le badge, le tracking et les ressources externes ont été retirés. Tout fonctionne en local avec le backend inclus.
+
+## Lancer le projet complet (frontend + backend)
+
+Node.js ≥ 22 requis, **zéro dépendance** :
+
+```
+node server.js        # ou npm start
+```
+
+→ http://localhost:8080 (autre port : `node server.js 3000`)
+
+La base SQLite et les fichiers uploadés se créent dans `data/` au premier lancement.
+
+## Déployer le frontend seul (Vercel, Netlify…)
+
+La racine du dépôt (`index.html` + `assets/` + `pages/` + `static/`) est déployable en statique. `vercel.json` gère les routes. Attention : sans le serveur, les fonctions dynamiques (upload, comptes, chat, transferts) ne répondent pas — il faut héberger `server.js` ailleurs (VPS, Railway, Render…) ou utiliser le site en local.
 
 ## Structure
 
-- `index.html` — page d'entrée originale
-- `assets/`, `pages/`, `static/` — **la build originale déployable telle quelle** (c'est ce que le site sert réellement ; à déployer sur Vercel/Netlify pour avoir le site en ligne)
-- `src/pages/` — les pages/routes (28 fichiers : studio, dashboard, chat, login, admin, t._code, s._siteId…)
-- `src/components/` — composants (17 : CreateTransferPanel, TransferCard, FileItem, DropZone…)
-- `src/lib/` — SDK et utilitaires (17 : client Base44 `dist-fQ_55YE0`, auth, useQuery, useServerFn…)
-- `src/vendor/` — dépendances embarquées (40 : React, TanStack Router/Query, icons lucide…)
-- `src/assets/` — CSS compilé
+- `index.html`, `assets/`, `pages/`, `static/` — frontend original (build déployée)
+- `server.js` — backend complet recréé : API entités, auth, uploads/downloads, chat WebSocket, fonctions serveur, AI Studio, hébergement de sites
+- `src/` — version **dé-minifiée lisible** du frontend (pages / components / lib / vendor) pour comprendre le code
+- `vercel.json` — réécritures SPA pour déploiement statique
 
-## Limites
+## Note
 
-- Le JSX apparaît sous forme d'appels `jsx()` — c'est du code compilé, pas le `.tsx` original
-- Les noms de variables restent courts (`e`, `t`, `w`…) — la déobfuscation ne peut pas deviner les vrais noms
-- Le backend (fonctions serveur) n'est pas inclus dans la build — il est recréé dans `leakdrop-local/server.js`
-
-## Pour le vrai source
-
-Si le projet est le tien : dans l'éditeur Base44 (app.base44.com), ton app permet d'exporter/télécharger le code source original — c'est là qu'il vit.
+Le vrai code source `.tsx` d'origine n'est pas public (app générée sur Base44) ; `src/` est la reconstruction dé-minifiée la plus fidèle.
