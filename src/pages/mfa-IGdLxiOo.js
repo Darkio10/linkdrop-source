@@ -266,7 +266,8 @@ async function I(e, t) {
   }
   return i;
 }
-var L = (e, t) => I(e === `verify` ? `auth/email-codes/verifications` : `auth/email-codes`, t);
+// Connexion par code email supprimée : les demandes sont refusées.
+var L = () => Promise.reject(new Error(`Email code sign-in is disabled`));
 function R() {
   let e = r();
   let [t, n] = (0, k.useState)(null);

@@ -5705,20 +5705,6 @@ function ya(e, t, n, r) {
     register(t) {
       return e.post(`/apps/${n}/auth/register`, t);
     },
-    verifyOtp({
-      email: t,
-      otpCode: r
-    }) {
-      return e.post(`/apps/${n}/auth/verify-otp`, {
-        email: t,
-        otp_code: r
-      });
-    },
-    resendOtp(t) {
-      return e.post(`/apps/${n}/auth/resend-otp`, {
-        email: t
-      });
-    },
     resetPasswordRequest(t) {
       return e.post(`/apps/${n}/auth/reset-password-request`, {
         email: t

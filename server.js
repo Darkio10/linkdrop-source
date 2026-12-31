@@ -183,7 +183,6 @@ function checkPassword(pw, stored) {
   try { return crypto.timingSafeEqual(Buffer.from(h, 'hex'), crypto.scryptSync(String(pw), salt, 32)); }
   catch { return false; }
 }
-const emailCodes = new Map();
 function issueToken(userId) {
   const t = crypto.randomBytes(24).toString('base64url');
   q.tokenPut.run(t, userId);
@@ -417,42 +416,10 @@ async function handleAuth(req, res, appId, action, params) {
       if (q.userByEmail.get(String(email).toLowerCase())) return sendErr(res, 409, 'An account already exists for this email');
       const id = rid();
       const data = { full_name: full_name || '', display_name: full_name || String(email).split('@')[0], role: 'user' };
-      q.putUser.run(id, String(email).toLowerCase(), hashPassword(password), JSON.stringify(data), 0);
-      // code OTP local : accepté tel quel côté verify-otp (tout code fonctionne)
-      return sendJson(res, 200, { success: true, otp_required: true, password_breached: false });
-    }
-    case 'verify-otp': {
-      const { email, otp_code } = body;
-      const row = q.userByEmail.get(String(email || '').toLowerCase());
-      if (!row) return sendErr(res, 404, 'No account found for this email');
-      if (!otp_code) return sendErr(res, 400, 'Missing OTP code');
-      q.putUser.run(row.id, row.email, row.password_hash, row.data, 1);
-      const user = publicUser(row);
-      return sendJson(res, 200, { access_token: issueToken(row.id), user });
-    }
-    case 'resend-otp':
-      return sendJson(res, 200, { success: true });
-    case 'email-codes': {
-      const { email } = body;
-      const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
-      emailCodes.set(String(email || '').toLowerCase(), code);
-      console.log(`  [auth] code de connexion pour ${email} : ${code}`);
-      return sendJson(res, 200, { success: true });
-    }
-    case 'email-codes/verifications': {
-      const { email, code } = body;
-      const key = String(email || '').toLowerCase();
-      if (!code || code !== emailCodes.get(key)) return sendErr(res, 400, "That code didn't work. Check it, or get a new one.");
-      emailCodes.delete(key);
-      let row = q.userByEmail.get(key);
-      if (!row) {
-        const id = rid();
-        const data = { full_name: key.split('@')[0], display_name: key.split('@')[0], role: 'user' };
-        q.putUser.run(id, key, '', JSON.stringify(data), 1);
-        row = q.userById.get(id);
-      }
-      q.putUser.run(row.id, row.email, row.password_hash, row.data, 1);
-      return sendJson(res, 200, { access_token: issueToken(row.id), user: publicUser(row) });
+      q.putUser.run(id, String(email).toLowerCase(), hashPassword(password), JSON.stringify(data), 1);
+      // Inscription par mot de passe : compte actif immédiatement, session ouverte.
+      const user = publicUser(q.userById.get(id));
+      return sendJson(res, 200, { success: true, otp_required: false, password_breached: false, access_token: issueToken(id), user });
     }
     case 'login': {
       const { email, password } = body;
@@ -994,7 +961,6 @@ const PAGES = {
   '/': 'index.html', '/browse': 'pages/browse.html', '/import': 'pages/import.html',
   '/chat': 'pages/chat.html', '/login': 'pages/login.html', '/register': 'pages/register.html',
   '/forgot-password': 'pages/forgot-password.html', '/reset-password': 'pages/reset-password.html',
-  '/mfa': 'pages/mfa.html',
 };
 const AUTHED_SHELL = 'pages/dashboard.html'; // coquille générique des pages protégées
 const AUTHED_ROUTES = ['/dashboard', '/transfers', '/files', '/favorites', '/imports',
@@ -1158,6 +1124,12 @@ const server = http.createServer(async (req, res) => {
       const fp = path.join(PUBLIC, p);
       if (!fp.startsWith(PUBLIC)) return send(res, 403, 'Forbidden');
       return serveFile(res, fp);
+    }
+
+    // --- MFA / code email supprimés : renvoi vers la connexion ----------------
+    if (p === '/mfa') {
+      res.writeHead(302, { location: '/login' });
+      return res.end();
     }
 
     // --- pages HTML -----------------------------------------------------------
