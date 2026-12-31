@@ -7,6 +7,7 @@ Ce dossier contient la meilleure reconstruction possible : les 102 fichiers JS d
 ## Structure
 
 - `index.html` — page d'entrée originale
+- `assets/`, `pages/`, `static/` — **la build originale déployable telle quelle** (c'est ce que le site sert réellement ; à déployer sur Vercel/Netlify pour avoir le site en ligne)
 - `src/pages/` — les pages/routes (28 fichiers : studio, dashboard, chat, login, admin, t._code, s._siteId…)
 - `src/components/` — composants (17 : CreateTransferPanel, TransferCard, FileItem, DropZone…)
 - `src/lib/` — SDK et utilitaires (17 : client Base44 `dist-fQ_55YE0`, auth, useQuery, useServerFn…)
