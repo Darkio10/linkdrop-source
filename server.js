@@ -7,11 +7,13 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { DatabaseSync } = require('node:sqlite');
+const { generateSiteHtml, applyAiEdit, deriveSiteTitle } = require('./ai-engine');
 
 const PORT = Number(process.argv[2] || process.env.PORT || 8080);
 const APP_ID = '6b358c86fd23ee4b3e3d1fcc';
 const ROOT = __dirname;
 const PUBLIC = fs.existsSync(path.join(ROOT, 'public')) ? path.join(ROOT, 'public') : ROOT;
+const CUSTOM_DIR = path.join(ROOT, 'custom'); // nouvelles pages dashboard + AI Studio
 const DATA_DIR = path.join(ROOT, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -252,6 +254,18 @@ function serveFile(res, filePath, extraHeaders = {}) {
 function serveHtml(res, filePath, replacements = {}) {
   let html = fs.readFileSync(filePath, 'utf8');
   for (const [k, v] of Object.entries(replacements)) html = html.split(k).join(v);
+  send(res, 200, html, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
+}
+
+// Petit pont injecté dans l'ancienne SPA React : toute navigation client vers
+// /dashboard ou /studio(/...) recharge la page pour servir les nouvelles pages.
+const BRIDGE_SCRIPT = `<script>(function(){try{document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(!a)return;var u;try{u=new URL(a.getAttribute('href'),location.origin)}catch(_){return}if(u.origin!==location.origin)return;var p=u.pathname;if(p==='/dashboard'||p==='/dashboard/'||p==='/studio'||p==='/studio/'||/^\\/studio\\/[^/]+\\/?$/.test(p)){e.preventDefault();e.stopPropagation();location.href=p+u.search+u.hash;}},true);}catch(_){}})();</script>`;
+function serveHtmlWithBridge(res, filePath, replacements = {}) {
+  let html = fs.readFileSync(filePath, 'utf8');
+  for (const [k, v] of Object.entries(replacements)) html = html.split(k).join(v);
+  if (!html.includes('ld-bridge')) {
+    html = html.replace(/<head[^>]*>/i, m => m + BRIDGE_SCRIPT.replace('<script>', '<script data-ld-bridge="1">'));
+  }
   send(res, 200, html, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
 }
 
@@ -751,33 +765,51 @@ const SERVER_FNS = {
     method: 'POST', auth: true,
     fn(d, user) {
       const prompt = String(d.prompt || 'Untitled site').slice(0, 2000);
-      const title = prompt.split(/\s+/).slice(0, 8).join(' ') || 'Untitled site';
-      const html = generateSiteHtml(title, prompt, d.project_type, d.target_platform);
+      const projectType = d.project_type || 'web';
+      const title = deriveSiteTitle(prompt, projectType);
+      const html = generateSiteHtml(title, prompt, projectType, d.target_platform);
       const credit = entGet('AiCredit', user.id) || { credits: 1000000, reset_at: Date.now() + 3600e3 };
       if (credit.reset_at <= Date.now()) { credit.credits = 1000000; credit.reset_at = Date.now() + 3600e3; }
       if (credit.credits < 10000) return { status: 'no_credits' };
       credit.credits -= 10000;
       entPut('AiCredit', { ...credit, id: user.id, owner_id: user.id });
       const site = entPut('AiSite', {
-        title, prompt, project_type: d.project_type || 'landing',
+        title, prompt, project_type: projectType,
         target_platform: d.target_platform || 'web', html, published: false,
-        build_status: 'ready', build_step: 'Ready', version: 1,
+        files: [{ path: 'index.html', content: html }],
+        build_status: 'ready', build_step: 'Projet généré', version: 1,
+        activity_log: [
+          { label: 'Brief analysé', detail: prompt.slice(0, 160), status: 'done', timestamp: now() },
+          { label: 'Design & contenu générés', detail: `Template ${projectType} responsive, ${html.length} caractères`, status: 'done', timestamp: now() },
+        ],
         thread_id: rid(12), owner_id: user.id, created_by_id: user.id,
       });
       return { site, status: 'ok' };
     },
   },
-  // siteChat — itération sur un site (studio)
+  // siteChat — itération réelle sur le HTML du site (moteur d'éditions local)
   '039f6eeefaab5e19df296b8d2b61e11278d276e3228d8d048394a792d489ab2c': {
     method: 'POST', auth: true,
-    fn(d, user) {
+    fn(d) {
       const site = entGet('AiSite', d.site_id);
       if (!site) throw Object.assign(new Error('Site not found'), { status: 404 });
-      const last = (d.messages || []).slice(-1)[0];
-      const note = last?.content || last?.text || '';
-      const html = site.html.replace('</body>', `<!-- edit: ${String(note).replace(/[<>&]/g, '')} -->\n</body>`);
-      const updated = entPut('AiSite', { ...site, html });
-      return { site: updated, reply: `I've noted your request: “${String(note).slice(0, 140)}”. (Local recreation — no AI backend, so the site HTML is unchanged apart from an annotation.)` };
+      const msgs = Array.isArray(d.messages) ? d.messages : [];
+      // Prend le dernier message UTILISATEUR (un indicateur de chargement
+      // assistant peut parfois être présent en dernière position côté client).
+      const userMsgs = msgs.filter(m => (m.role === 'user' || m.sender === 'user') && String(m.content || m.text || '').trim());
+      const last = userMsgs[userMsgs.length - 1] || msgs.slice(-1)[0];
+      const note = String(last?.content || last?.text || '').trim();
+      if (!note || note === '…') return { site, reply: 'Dis-moi ce que je dois modifier 🙂' };
+      const result = applyAiEdit(site.html || '', note, site);
+      const log = Array.isArray(site.activity_log) ? site.activity_log : [];
+      log.push({ label: 'Modification IA', detail: note.slice(0, 200), status: 'done', timestamp: now() });
+      const updated = entPut('AiSite', {
+        ...site, html: result.html, version: (site.version || 1) + 1,
+        build_status: 'ready', build_step: 'Projet à jour',
+        activity_log: log.slice(-40),
+        files: [{ path: 'index.html', content: result.html }],
+      });
+      return { site: updated, reply: result.reply };
     },
   },
   // setSitePublished — hosting + studio
@@ -875,16 +907,7 @@ const SERVER_FNS = {
   },
 };
 
-// générateur de site très simple pour remplacer l'IA
-function generateSiteHtml(title, prompt, type = 'landing') {
-  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  const words = prompt.split(/\s+/).filter(w => w.length > 4).slice(0, 6);
-  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>${esc(title)}</title>
-<style>body{margin:0;font-family:Inter,system-ui,sans-serif;background:#0b0b0f;color:#eee}.hero{min-height:70vh;display:grid;place-items:center;text-align:center;background:linear-gradient(135deg,#1a1a2e,#0f3460);padding:2rem}.hero h1{font-size:clamp(2rem,6vw,4rem);margin:0;background:linear-gradient(90deg,#7c7cf8,#2dd4bf);-webkit-background-clip:text;background-clip:text;color:transparent}.hero p{max-width:560px;color:#aab}.btn{display:inline-block;margin-top:1.5rem;padding:.8rem 2rem;border-radius:999px;background:linear-gradient(90deg,#5b5bd6,#2dd4bf);color:#fff;text-decoration:none;font-weight:600}.cards{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));max-width:1000px;margin:0 auto;padding:3rem 1.5rem}.card{background:#14141c;border:1px solid #ffffff14;border-radius:16px;padding:1.25rem}.card h3{margin-top:0;color:#8ef0dd}footer{text-align:center;padding:2rem;color:#556;font-size:.85rem}</style></head>
-<body><section class="hero"><div><h1>${esc(title)}</h1><p>${esc(prompt.slice(0, 220))}</p><a class="btn" href="#">Get started</a></div></section>
-<section class="cards">${(words.length ? words : ['Fast', 'Simple', 'Reliable']).map(w => `<div class="card"><h3>${esc(w[0].toUpperCase() + w.slice(1))}</h3><p>Built for “${esc(title)}” — generated locally from your brief.</p></div>`).join('')}</section>
-<footer>Made with LinkDrop AI Studio — local recreation, no AI backend.</footer></body></html>`;
-}
+// generateSiteHtml / applyAiEdit / deriveSiteTitle → ./ai-engine.js
 
 // ---------------------------------------------------------------------------
 // Chat — actor SiteChat (WebSocket brut, protocole partysocket)
@@ -1103,7 +1126,31 @@ const server = http.createServer(async (req, res) => {
     }
     if (p.startsWith('/s/')) {
       const id = p.slice(3).split('/')[0];
+      // Site publié : on sert directement le HTML généré (rapide, autonome).
+      const pubSite = entGet('AiSite', id);
+      if (pubSite && pubSite.published && pubSite.html) {
+        return send(res, 200, pubSite.html, {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'public, max-age=60',
+        });
+      }
+      // Brouillon / inconnu : la coquille React gère l'aperçu propriétaire.
       return serveHtml(res, path.join(PUBLIC, 'pages/s_site.html'), { __SITEID__: id });
+    }
+
+    // --- assets des nouvelles pages (dashboard / studio) --------------------
+    if (p.startsWith('/custom/')) {
+      const fp = path.join(CUSTOM_DIR, path.basename(p));
+      if (!fp.startsWith(CUSTOM_DIR) || !fs.existsSync(fp)) return send(res, 404, 'Not found');
+      return serveFile(res, fp);
+    }
+
+    // --- nouvelles pages custom (remplacent la coquille React) ---------------
+    if (p === '/dashboard' || p === '/dashboard/') {
+      return serveHtml(res, path.join(CUSTOM_DIR, 'dashboard.html'));
+    }
+    if (p === '/studio' || p === '/studio/' || /^\/studio\/[^/]+\/?$/.test(p)) {
+      return serveHtml(res, path.join(CUSTOM_DIR, 'studio.html'));
     }
 
     // --- assets statiques -----------------------------------------------------
@@ -1117,11 +1164,11 @@ const server = http.createServer(async (req, res) => {
     const pageFile = PAGES[p] || (AUTHED_ROUTES.some(r => p === r || p.startsWith(r + '/')) ? AUTHED_SHELL : null);
     if (pageFile) {
       const fp = path.join(PUBLIC, pageFile);
-      if (fs.existsSync(fp)) return serveHtml(res, fp);
+      if (fs.existsSync(fp)) return serveHtmlWithBridge(res, fp);
     }
     // fallback SPA : coquille authed pour le reste des routes internes
     const shell = path.join(PUBLIC, AUTHED_SHELL);
-    if (fs.existsSync(shell)) return serveHtml(res, shell);
+    if (fs.existsSync(shell)) return serveHtmlWithBridge(res, shell);
     send(res, 404, 'Not found');
   } catch (e) {
     console.error(e);
