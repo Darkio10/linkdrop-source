@@ -1,0 +1,16 @@
+{
+  "cleanUrls": true,
+  "rewrites": [
+    { "source": "/browse", "destination": "/pages/browse.html" },
+    { "source": "/chat", "destination": "/pages/chat.html" },
+    { "source": "/import", "destination": "/pages/import.html" },
+    { "source": "/login", "destination": "/pages/login.html" },
+    { "source": "/register", "destination": "/pages/register.html" },
+    { "source": "/mfa", "destination": "/pages/mfa.html" },
+    { "source": "/forgot-password", "destination": "/pages/forgot-password.html" },
+    { "source": "/reset-password", "destination": "/pages/reset-password.html" },
+    { "source": "/t/:code", "destination": "/pages/t_code.html" },
+    { "source": "/s/:id", "destination": "/pages/s_site.html" },
+    { "source": "/:path((?!api|assets|static|_serverFn|pages|favicon).*)", "destination": "/pages/dashboard.html" }
+  ]
+}
