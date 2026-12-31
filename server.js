@@ -63,6 +63,9 @@ const q = {
   delEnt: db.prepare('DELETE FROM entities WHERE name=? AND id=?'),
   userByEmail: db.prepare('SELECT * FROM users WHERE email=?'),
   userById: db.prepare('SELECT * FROM users WHERE id=?'),
+  allUsers: db.prepare('SELECT * FROM users'),
+  countUsers: db.prepare('SELECT COUNT(*) AS n FROM users'),
+  delUser: db.prepare('DELETE FROM users WHERE id=?'),
   putUser: db.prepare('INSERT OR REPLACE INTO users (id,email,password_hash,data,verified) VALUES (?,?,?,?,?)'),
   tokenGet: db.prepare('SELECT user_id FROM tokens WHERE token=?'),
   tokenPut: db.prepare('INSERT OR REPLACE INTO tokens (token,user_id) VALUES (?,?)'),
@@ -200,7 +203,37 @@ function authUser(req) {
   const r = q.tokenGet.get(token);
   if (!r) return null;
   const u = q.userById.get(r.user_id);
-  return u ? { id: u.id, email: u.email, ...JSON.parse(u.data) } : null;
+  if (!u) return null;
+  const data = JSON.parse(u.data);
+  if (data.suspended) return null; // compte suspendu par la modération
+  return { id: u.id, email: u.email, ...data };
+}
+
+// --- notifications ----------------------------------------------------------
+// Crée une notification persistée pour un membre (jamais pour soi-même).
+function notify(userId, { type, text, href, icon }, actorId) {
+  if (!userId || (actorId && actorId === userId)) return;
+  entPut('Notification', {
+    user_id: userId, type: type || 'system', text: String(text || '').slice(0, 300),
+    href: href || '/dashboard', icon: icon || null, read: false,
+    owner_id: userId, created_by_id: actorId || null,
+  });
+}
+function displayNameOf(user) {
+  return user?.display_name || user?.full_name || user?.email || 'Un membre';
+}
+// Prévient les abonnés lorsqu'un membre publie un transfert public.
+function notifyFollowers(user, t) {
+  if (!t || t.visibility !== 'public' || t.status !== 'active') return;
+  for (const f of entAll('Follow')) {
+    if (f.following_id === user.id && f.created_by_id) {
+      notify(f.created_by_id, {
+        type: 'new_transfer', icon: 'send',
+        href: t.code ? '/t/' + encodeURIComponent(t.code) : '/community',
+        text: `${displayNameOf(user)} a publié « ${t.title || t.code} »`,
+      }, user.id);
+    }
+  }
 }
 
 // --- helpers HTTP -----------------------------------------------------------
@@ -258,7 +291,7 @@ function serveHtml(res, filePath, replacements = {}) {
 
 // Petit pont injecté dans l'ancienne SPA React : toute navigation client vers
 // /dashboard ou /studio(/...) recharge la page pour servir les nouvelles pages.
-const BRIDGE_SCRIPT = `<script>(function(){try{document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(!a)return;var u;try{u=new URL(a.getAttribute('href'),location.origin)}catch(_){return}if(u.origin!==location.origin)return;var p=u.pathname;if(p==='/dashboard'||p==='/dashboard/'||p==='/studio'||p==='/studio/'||/^\\/studio\\/[^/]+\\/?$/.test(p)){e.preventDefault();e.stopPropagation();location.href=p+u.search+u.hash;}},true);}catch(_){}})();</script>`;
+const BRIDGE_SCRIPT = `<script>(function(){try{document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(!a)return;var u;try{u=new URL(a.getAttribute('href'),location.origin)}catch(_){return}if(u.origin!==location.origin)return;var p=u.pathname;if(p==='/dashboard'||p==='/dashboard/'||p==='/studio'||p==='/studio/'||/^\\/studio\\/[^/]+\\/?$/.test(p)||/^\\/(community|collections|notifications|moderation)\\/?$/.test(p)||/^\\/u\\/[^/]+\\/?$/.test(p)){e.preventDefault();e.stopPropagation();location.href=p+u.search+u.hash;}},true);}catch(_){}})();</script>`;
 function serveHtmlWithBridge(res, filePath, replacements = {}) {
   let html = fs.readFileSync(filePath, 'utf8');
   for (const [k, v] of Object.entries(replacements)) html = html.split(k).join(v);
@@ -275,7 +308,7 @@ const OPEN_ENTITIES = new Set(['Transfer', 'SharedFile', 'PlatformConfig', 'Favo
   'DownloadEvent', 'ImportHistory', 'AiSite', 'UserProfile', 'Suggestion', 'MediaItem']);
 
 function canRead(name, user) {
-  if (name === 'User') return !!user;
+  if (name === 'User' || name === 'Notification' || name === 'Report' || name === 'ModerationLog') return !!user;
   return true; // lecture publique (comme le site d'origine, qui filtre côté serveur)
 }
 function sanitizeForAnon(name, rec, user) {
@@ -285,8 +318,65 @@ function sanitizeForAnon(name, rec, user) {
     return rest;
   }
   if (name === 'SharedFile') { const { file_uri, ...rest } = rec; return rest; }
-  if (name === 'User') { const { email, ...rest } = rec; return rest; }
+  if (name === 'User') {
+    if (user && user.role === 'admin') return rec;
+    const { email, ...rest } = rec;
+    return rest;
+  }
   return rec;
+}
+
+// Droits d'écriture : admin, propriétaire de l'enregistrement, ou création.
+function canMutate(name, rec, user) {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (name === 'User' || name === 'Report' || name === 'PlatformConfig') return false;
+  if (name === 'Notification') return !!rec && rec.user_id === user.id;
+  if (rec && rec.created_by_id && rec.created_by_id !== user.id) return false;
+  return true;
+}
+
+// L'entité User est adossée à la table users (id, email, data, ...).
+async function handleUserEntity(req, res, actor, sub, params) {
+  if (!actor) return sendErr(res, 401, 'Authentication required');
+  const all = () => q.allUsers.all().map(publicUser);
+  if ((sub === 'v2/list' || sub === '') && req.method === 'GET') {
+    const { out, total } = applyQuery(all(), params);
+    const items = out.map(u => sanitizeForAnon('User', u, actor));
+    if (sub === '') return sendJson(res, 200, items);
+    const limit = Number(params.limit || 50), cursor = Number(params.cursor || 0);
+    const next = cursor + items.length < total ? String(cursor + items.length) : null;
+    return sendJson(res, 200, { items, next_cursor: next, total });
+  }
+  if (sub === 'count' && req.method === 'GET') return sendJson(res, 200, { count: all().length });
+  if (sub === 'aggregate' && req.method === 'POST') {
+    const body = await readJson(req);
+    const recs = applyQuery(all(), { q: body.query ? JSON.stringify(body.query) : null }).out;
+    return sendJson(res, 200, { value: recs.length, count: recs.length });
+  }
+  if (sub && req.method === 'GET') {
+    const row = q.userById.get(sub);
+    if (!row) return sendErr(res, 404, 'User record not found', { code: 'not_found' });
+    return sendJson(res, 200, sanitizeForAnon('User', publicUser(row), actor));
+  }
+  if (sub && req.method === 'PUT') {
+    if (actor.role !== 'admin') return sendErr(res, 403, 'Admin only');
+    const row = q.userById.get(sub);
+    if (!row) return sendErr(res, 404, 'User record not found', { code: 'not_found' });
+    const body = await readJson(req);
+    const data = { ...JSON.parse(row.data) };
+    for (const k of ['role', 'suspended', 'full_name', 'display_name', 'bio']) {
+      if (body[k] !== undefined) data[k] = body[k];
+    }
+    q.putUser.run(row.id, row.email, row.password_hash, JSON.stringify(data), row.verified);
+    return sendJson(res, 200, { ...publicUser(row), ...data });
+  }
+  if (sub && req.method === 'DELETE') {
+    if (actor.role !== 'admin') return sendErr(res, 403, 'Admin only');
+    q.delUser.run(sub);
+    return sendJson(res, 200, { deleted: true, id: sub });
+  }
+  return send(res, 404, 'Not found');
 }
 
 async function handleEntities(req, res, appId, name, rest, params) {
@@ -295,10 +385,20 @@ async function handleEntities(req, res, appId, name, rest, params) {
     return sendErr(res, 401, `Authentication required to ${rest === 'me' || !rest ? 'list' : 'view'} ${name === 'User' ? 'users' : 'records'}`);
   }
   const sub = rest || '';
+  if (name === 'User') return await handleUserEntity(req, res, user, sub, params);
+
+  // Cloisonnement des données privées : chacun ne voit que ses notifications,
+  // ses signalements et son journal de modération (les admins voient tout).
+  function scoped(recs) {
+    if (!user || user.role === 'admin') return recs;
+    if (name === 'Notification') return recs.filter(r => r.user_id === user.id);
+    if (name === 'Report' || name === 'ModerationLog') return recs.filter(r => r.created_by_id === user.id);
+    return recs;
+  }
 
   // GET /entities/{name}/v2/list
   if (sub === 'v2/list' && req.method === 'GET') {
-    let recs = entAll(name);
+    let recs = scoped(entAll(name));
     if (!user) recs = recs.filter(r => name !== 'Transfer' || r.visibility === 'public' || r.created_by_id == null);
     const { out, total } = applyQuery(recs, params);
     const limit = Number(params.limit || 50);
@@ -308,13 +408,13 @@ async function handleEntities(req, res, appId, name, rest, params) {
   }
   // GET /entities/{name}/count
   if (sub === 'count' && req.method === 'GET') {
-    const { total } = applyQuery(entAll(name), params);
+    const { total } = applyQuery(scoped(entAll(name)), params);
     return sendJson(res, 200, { count: total });
   }
   // POST /entities/{name}/aggregate
   if (sub === 'aggregate' && req.method === 'POST') {
     const body = await readJson(req);
-    const recs = applyQuery(entAll(name), { q: body.query ? JSON.stringify(body.query) : null }).out;
+    const recs = applyQuery(scoped(entAll(name)), { q: body.query ? JSON.stringify(body.query) : null }).out;
     const field = body.field || body.column;
     let value = 0;
     if (body.operation === 'count' || !field) value = recs.length;
@@ -366,7 +466,7 @@ async function handleEntities(req, res, appId, name, rest, params) {
   // GET/POST /entities/{name}
   if (!sub) {
     if (req.method === 'GET') {
-      let recs = entAll(name);
+      let recs = scoped(entAll(name));
       if (!user && name === 'Transfer') recs = recs.filter(r => r.visibility === 'public');
       const { out } = applyQuery(recs, params);
       return sendJson(res, 200, out.map(r => sanitizeForAnon(name, r, user)));
@@ -374,7 +474,41 @@ async function handleEntities(req, res, appId, name, rest, params) {
     if (req.method === 'POST') {
       if (!user) return sendErr(res, 401, 'Authentication required to create records');
       const body = await readJson(req);
+      // Unicité des relations sociales : un seul like / follow / favori par membre.
+      if (name === 'Follow' || name === 'TransferLike') {
+        const key = name === 'Follow' ? 'following_id' : 'transfer_id';
+        const ex = entAll(name).find(r => r.created_by_id === user.id && r[key] === body[key]);
+        if (ex) return sendJson(res, 200, ex);
+      }
+      if (name === 'Follow') { body.follower_name = body.follower_name || displayNameOf(user); }
+      if (name === 'Report') {
+        // Un seul signalement ouvert par membre et par cible.
+        const dup = entAll('Report').find(r => r.created_by_id === user.id && r.target_type === body.target_type && r.target_id === body.target_id && r.status === 'open');
+        if (dup) return sendJson(res, 200, dup);
+        body.status = 'open';
+      }
       const rec = entPut(name, { ...body, created_by_id: body.created_by_id ?? user.id });
+      if (name === 'Report') {
+        for (const row of q.allUsers.all()) {
+          const u = JSON.parse(row.data);
+          if (u.role === 'admin' && !u.suspended) {
+            notify(row.id, { type: 'report', icon: 'alert', href: '/moderation', text: `Nouveau signalement (${rec.target_type || 'contenu'}) : ${rec.reason || 'à examiner'}` }, user.id);
+          }
+        }
+      }
+      // Notifications sociales pour le propriétaire du contenu concerné.
+      if (name === 'Comment') {
+        const t = entGet('Transfer', rec.transfer_id);
+        if (t) notify(t.owner_id, { type: 'comment', icon: 'message', href: t.code ? '/t/' + encodeURIComponent(t.code) : '/community', text: `${displayNameOf(user)} a commenté « ${t.title || t.code} »` }, user.id);
+      } else if (name === 'Follow') {
+        notify(rec.following_id, { type: 'follow', icon: 'userPlus', href: '/u/' + user.id, text: `${displayNameOf(user)} a commencé à vous suivre` }, user.id);
+      } else if (name === 'TransferLike') {
+        const t = entGet('Transfer', rec.transfer_id);
+        if (t) notify(t.owner_id, { type: 'like', icon: 'heart', href: t.code ? '/t/' + encodeURIComponent(t.code) : '/community', text: `${displayNameOf(user)} a aimé « ${t.title || t.code} »` }, user.id);
+      } else if (name === 'Favorite') {
+        const t = entGet('Transfer', rec.transfer_id);
+        if (t) notify(t.owner_id, { type: 'favorite', icon: 'bookmark', href: t.code ? '/t/' + encodeURIComponent(t.code) : '/community', text: `${displayNameOf(user)} a enregistré « ${t.title || t.code} »` }, user.id);
+      }
       return sendJson(res, 201, rec);
     }
     if (req.method === 'DELETE') { // deleteMany
@@ -389,14 +523,17 @@ async function handleEntities(req, res, appId, name, rest, params) {
   if (sub) {
     const rec = entGet(name, sub);
     if (!rec) return sendErr(res, 404, `${name} record not found`, { code: 'not_found' });
+    if (scoped([rec]).length === 0) return sendErr(res, 403, 'You cannot view this record');
     if (req.method === 'GET') return sendJson(res, 200, sanitizeForAnon(name, rec, user));
     if (req.method === 'PUT') {
       if (!user) return sendErr(res, 401, 'Authentication required');
+      if (!canMutate(name, rec, user)) return sendErr(res, 403, 'You cannot modify this record');
       const body = await readJson(req);
       return sendJson(res, 200, entPut(name, { ...rec, ...body, id: rec.id }));
     }
     if (req.method === 'DELETE') {
       if (!user) return sendErr(res, 401, 'Authentication required');
+      if (!canMutate(name, rec, user)) return sendErr(res, 403, 'You cannot delete this record');
       entDel(name, sub);
       return sendJson(res, 200, { deleted: true, id: sub });
     }
@@ -415,7 +552,9 @@ async function handleAuth(req, res, appId, action, params) {
       if (!email || !password) return sendErr(res, 400, 'Email and password are required');
       if (q.userByEmail.get(String(email).toLowerCase())) return sendErr(res, 409, 'An account already exists for this email');
       const id = rid();
-      const data = { full_name: full_name || '', display_name: full_name || String(email).split('@')[0], role: 'user' };
+      // Le premier compte créé devient administrateur (panneau admin + modération).
+      const role = q.countUsers.get().n === 0 ? 'admin' : 'user';
+      const data = { full_name: full_name || '', display_name: full_name || String(email).split('@')[0], role };
       q.putUser.run(id, String(email).toLowerCase(), hashPassword(password), JSON.stringify(data), 1);
       // Inscription par mot de passe : compte actif immédiatement, session ouverte.
       const user = publicUser(q.userById.get(id));
@@ -426,6 +565,7 @@ async function handleAuth(req, res, appId, action, params) {
       const row = q.userByEmail.get(String(email || '').toLowerCase());
       if (!row || !checkPassword(password, row.password_hash))
         return sendErr(res, 401, 'Invalid email or password');
+      if (JSON.parse(row.data).suspended) return sendErr(res, 403, 'This account has been suspended');
       q.putUser.run(row.id, row.email, row.password_hash, row.data, 1);
       return sendJson(res, 200, { access_token: issueToken(row.id), user: publicUser(row) });
     }
@@ -529,6 +669,8 @@ function recordDownload(t, file, req) {
   });
   entPut('Transfer', { ...t, download_count: (t.download_count || 0) + 1 });
   if (file) entPut('SharedFile', { ...file, download_count: (file.download_count || 0) + 1 });
+  const actor = req ? authUser(req) : null;
+  notify(t.owner_id, { type: 'download', icon: 'download', href: '/transfers', text: `Téléchargement de ${file?.name || 'un fichier'} — ${t.title || t.code}` }, actor?.id);
 }
 
 // --- décodeur seroval (format TanStack Start) --------------------------------
@@ -597,6 +739,7 @@ const SERVER_FNS = {
         category: fileCategory(f.name, f.mime), position: i, download_count: 0,
         storage: 'local', created_by_id: user.id,
       }));
+      notifyFollowers(user, t);
       return t;
     },
   },
@@ -633,6 +776,8 @@ const SERVER_FNS = {
     fn(d, user) {
       const t = entGet('Transfer', d.id);
       if (!t) throw Object.assign(new Error('Transfer not found'), { status: 404 });
+      if (t.created_by_id !== user.id && t.owner_id !== user.id && user.role !== 'admin')
+        throw Object.assign(new Error('You cannot modify this transfer'), { status: 403 });
       const patch = {};
       for (const k of ['title', 'description', 'visibility', 'expires_at', 'download_limit', 'status']) {
         if (d[k] !== undefined) patch[k] = d[k];
@@ -641,16 +786,23 @@ const SERVER_FNS = {
         patch.password = d.password || null;
         patch.has_password = !!d.password;
       }
-      return { status: 'ok', transfer: transferDto(entPut('Transfer', { ...t, ...patch })) };
+      const updated = entPut('Transfer', { ...t, ...patch });
+      if (t.visibility !== 'public' && updated.visibility === 'public') notifyFollowers(user, updated);
+      return { status: 'ok', transfer: transferDto(updated) };
     },
   },
   // deleteTransfer
   '6a4b334728331febcc4e677dd337f16992b2c3f85fd27d47f753fc5c4b5f6026': {
     method: 'POST', auth: true,
-    fn(d) {
+    fn(d, user) {
       const t = entGet('Transfer', d.id);
       if (!t) return { status: 'not_found' };
+      if (t.created_by_id !== user.id && t.owner_id !== user.id && user.role !== 'admin')
+        throw Object.assign(new Error('You cannot delete this transfer'), { status: 403 });
       entAll('SharedFile').filter(f => f.transfer_id === t.id).forEach(f => entDel('SharedFile', f.id));
+      for (const related of ['Favorite', 'TransferLike', 'Comment']) {
+        entAll(related).filter(r => r.transfer_id === t.id).forEach(r => entDel(related, r.id));
+      }
       entDel('Transfer', t.id);
       return { status: 'ok' };
     },
@@ -1117,6 +1269,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/studio' || p === '/studio/' || /^\/studio\/[^/]+\/?$/.test(p)) {
       return serveHtml(res, path.join(CUSTOM_DIR, 'studio.html'));
+    }
+    // Pages sociales / modération (shell commun custom/social.js)
+    if (/^\/(community|collections|notifications|moderation)\/?$/.test(p) || /^\/u\/[^/]+\/?$/.test(p)) {
+      return serveHtml(res, path.join(CUSTOM_DIR, 'social.html'));
     }
 
     // --- assets statiques -----------------------------------------------------

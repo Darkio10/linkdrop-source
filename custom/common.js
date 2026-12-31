@@ -77,6 +77,13 @@
     film: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18M17 3v18M3 7.5h4M3 12h18M3 16.5h4M17 7.5h4M17 16.5h4"/>',
     music2: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
     zip: '<path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/>',
+    userPlus: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" x2="19" y1="8" y2="14"/><line x1="22" x2="16" y1="11" y2="11"/>',
+    userMinus: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="22" x2="16" y1="11" y2="11"/>',
+    shieldCheck: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+    flag: '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" x2="4" y1="22" y2="15"/>',
+    list: '<line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/><line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/><line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/>',
+    edit: '<path d="M12 20h9"/><path d="M16.376 3.622a1 1 0 0 1 3.002 3.002L7.368 18.635a2 2 0 0 1-.855.506l-2.872.838a.5.5 0 0 1-.62-.62l.838-2.872a2 2 0 0 1 .506-.854z"/>',
+    bookmarkPlus: '<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/><line x1="12" x2="12" y1="7" y2="13"/><line x1="15" x2="9" y1="10" y2="10"/>',
   };
   function icon(name, cls = '') {
     const body = P[name] || P.grid;
@@ -110,6 +117,22 @@
     const res = await api(`entities/${name}/v2/list?q=${q}&limit=200${extra ? '&' + extra : ''}`);
     return res.items || [];
   }
+  async function createEntity(name, data = {}) {
+    return api(`entities/${name}`, { method: 'POST', body: JSON.stringify(data) });
+  }
+  async function updateEntity(name, id, data = {}) {
+    return api(`entities/${name}/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(data) });
+  }
+  async function deleteEntity(name, id) {
+    return api(`entities/${name}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+  async function loadNotifications(userId) {
+    if (!userId) return [];
+    try {
+      const items = await listEntity('Notification', { user_id: userId }, 'sort=-created_date');
+      return items.sort((a, b) => new Date(b.created_date || 0) - new Date(a.created_date || 0));
+    } catch { return []; }
+  }
   async function serverFn(hash, data = {}, method = 'POST') {
     const res = await fetch('/_serverFn/' + hash, {
       method,
@@ -122,6 +145,8 @@
   }
   const FN = {
     createTransfer: '2093d8d7c010cfa91d29c0be6a8567e7c4dff0542468a6efaf0be6bfa3b61378',
+    deleteTransfer: '6a4b334728331febcc4e677dd337f16992b2c3f85fd27d47f753fc5c4b5f6026',
+    updateTransfer: '85dd5bd8165af3d2ac9b62c92af4a5017ead4a73889e89a79be9f892d2e87b05',
     getAiCredits: '9af370c4f36af1250e13b2ad8474b012f4a3862d5b8d64b9185b1a5e26a5c6b7',
     generateSite: '515ee91914eff3deed027b10d264f08a3bfc60a411b8ed4dbd3af401d34afd05',
     siteChat: '039f6eeefaab5e19df296b8d2b61e11278d276e3228d8d048394a792d489ab2c',
@@ -177,17 +202,22 @@
   const NAV = [
     { section: 'Workspace' },
     { id: 'dashboard', label: 'Dashboard', icon: 'home', href: '/dashboard' },
+    { id: 'community', label: 'Communauté', icon: 'users', href: '/community' },
     { id: 'browse', label: 'Rechercher', icon: 'search', href: '/browse' },
     { id: 'transfers', label: 'Mes transferts', icon: 'send', href: '/transfers' },
     { id: 'files', label: 'Mes fichiers', icon: 'folder', href: '/files' },
-    { id: 'favorites', label: 'Collections', icon: 'bookmark', href: '/favorites' },
-    { id: 'browse-trend', label: 'Tendances', icon: 'flame', href: '/browse' },
+    { id: 'collections', label: 'Collections', icon: 'bookmark', href: '/collections' },
+    { id: 'trending', label: 'Tendances', icon: 'flame', href: '/community?tab=trending' },
+    { id: 'notifications', label: 'Notifications', icon: 'bell', href: '/notifications' },
     { id: 'imports', label: "Historique d'import", icon: 'link', href: '/imports' },
+    { section: 'Création' },
     { id: 'studio', label: 'AI Studio', icon: 'sparkles', href: '/studio' },
     { id: 'hosting', label: 'Hébergement web', icon: 'globe', href: '/hosting' },
     { id: 'media', label: 'Media Manager', icon: 'image', href: '/media' },
     { id: 'assistant', label: 'Assistant IA', icon: 'bot', href: '/assistant' },
+    { section: 'Compte' },
     { id: 'settings', label: 'Paramètres', icon: 'settings', href: '/settings' },
+    { id: 'moderation', label: 'Modération', icon: 'shield', href: '/moderation', adminOnly: true },
   ];
 
   function brandSvg() {
@@ -267,13 +297,16 @@
 
     // nav
     const nav = $('#nav');
+    const isAdmin = user?.role === 'admin';
     NAV.forEach(item => {
       if (item.section) {
         const l = document.createElement('div');
-        l.className = 'nav-label'; l.textContent = item.section === 'Workspace' ? 'Espace de travail' : item.section;
+        l.className = 'nav-label';
+        l.textContent = item.section === 'Workspace' ? 'Espace de travail' : item.section;
         nav.appendChild(l);
         return;
       }
+      if (item.adminOnly && !isAdmin) return;
       const a = document.createElement('a');
       a.className = 'nav-item' + (item.id === active ? ' active' : '');
       a.href = item.href;
@@ -292,6 +325,13 @@
     initTheme();
 
     const bellPop = $('#bellPop');
+    // Notifications réelles (entité Notification) ; rafraîchies à chaque rendu.
+    if (!notifications || !notifications.length) {
+      notifications = await loadNotifications(user?.id).catch(() => []);
+    }
+    const unread = notifications.filter(n => !n.read).length;
+    const bellCount = $('#bellCount');
+    if (bellCount) { if (unread) { bellCount.style.display = 'grid'; bellCount.textContent = unread > 9 ? '9+' : unread; } else bellCount.style.display = 'none'; }
     $('#bellBtn').onclick = e => { e.stopPropagation(); $('#userPop').classList.remove('open'); bellPop.classList.toggle('open'); renderBell(notifications); };
     $('#userBtn').onclick = e => { e.stopPropagation(); bellPop.classList.remove('open'); $('#userPop').classList.toggle('open'); };
     document.addEventListener('click', e => {
@@ -322,16 +362,22 @@
   function renderBell(notifications) {
     const pop = $('#bellPop');
     const count = $('#bellCount');
-    if (notifications.length) { count.style.display = 'grid'; count.textContent = notifications.length > 9 ? '9+' : notifications.length; }
+    const unread = notifications.filter(n => !n.read).length;
+    if (unread) { count.style.display = 'grid'; count.textContent = unread > 9 ? '9+' : unread; }
     else count.style.display = 'none';
-    pop.innerHTML = `<div class="pop-head"><b>Notifications</b><a href="/dashboard">Tout voir</a></div>` +
+    pop.innerHTML = `<div class="pop-head"><b>Notifications</b><a href="/notifications">Tout voir</a></div>` +
       (notifications.length ? notifications.slice(0, 8).map(n => `
-        <div class="pop-item" data-href="${n.href || '/dashboard'}">
+        <div class="pop-item${n.read ? '' : ' unread'}" data-id="${esc(n.id)}" data-href="${esc(n.href || '/dashboard')}">
           <span class="pi-ic">${icon(n.icon || 'zap')}</span>
-          <div><p>${esc(n.text)}</p><time>${timeAgo(n.at)}</time></div>
+          <div><p>${esc(n.text)}</p><time>${timeAgo(n.created_date || n.at)}</time></div>
         </div>`).join('')
-        : `<div class="pop-empty">${icon('bell')}<br>Aucune notification pour le moment.</div>`);
-    $$('.pop-item', pop).forEach(el => el.onclick = () => location.href = el.dataset.href);
+        : `<div class="pop-empty">${icon('bell')}<br>Aucune notification pour le moment.</div>`) +
+      (notifications.length ? `<div class="pop-foot"><a href="/notifications">Voir toutes les notifications${unread ? ` (${unread} non lues)` : ''}</a></div>` : '');
+    $$('.pop-item', pop).forEach(el => el.onclick = async () => {
+      const id = el.dataset.id;
+      if (id) { try { await updateEntity('Notification', id, { read: true }); } catch { } }
+      location.href = el.dataset.href;
+    });
   }
 
   async function loadUser() {
@@ -423,5 +469,5 @@
     </svg>`;
   }
 
-  window.LD = { $, $$, icon, api, listEntity, serverFn, FN, esc, fmtBytes, fmtNum, timeAgo, initials, daysAgo, dayKey, toast, renderShell, openModal, sparkline, brandSvg, APP_ID };
+  window.LD = { $, $$, icon, api, listEntity, createEntity, updateEntity, deleteEntity, loadNotifications, serverFn, FN, esc, fmtBytes, fmtNum, timeAgo, initials, daysAgo, dayKey, toast, renderShell, openModal, sparkline, brandSvg, APP_ID };
 })();

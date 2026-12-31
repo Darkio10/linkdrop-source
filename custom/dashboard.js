@@ -17,7 +17,6 @@
       USER = await D.renderShell('dashboard', { notifications: [] });
       renderSkeleton();
       DATA = await loadData();
-      await D.renderShell('dashboard', { notifications: buildNotifications(DATA) });
       USER = window.LD_USER || USER;
       render();
     } catch (e) {
@@ -43,7 +42,7 @@
   async function loadData() {
     const uid = USER.id;
     const mine = (name) => D.listEntity(name, { $or: [{ owner_id: uid }, { created_by_id: uid }] }).catch(() => []);
-    const [transfers, files, downloads, favorites, sites, media, users, publicTransfers] = await Promise.all([
+    const [transfers, files, downloads, favorites, sites, media, users, publicTransfers, notifications, playlists] = await Promise.all([
       mine('Transfer'),
       mine('SharedFile'),
       mine('DownloadEvent'),
@@ -52,8 +51,10 @@
       mine('MediaItem'),
       D.listEntity('User', {}).catch(() => []),
       D.listEntity('Transfer', { visibility: 'public', status: 'active' }, 'sort=-download_count').catch(() => []),
+      D.loadNotifications(uid).catch(() => []),
+      mine('Playlist').catch(() => []),
     ]);
-    return { transfers, files, downloads, favorites, sites, media, users, publicTransfers };
+    return { transfers, files, downloads, favorites, sites, media, users, publicTransfers, notifications, playlists };
   }
 
   /* ---------------- stats & séries ---------------- */
@@ -111,7 +112,7 @@
     const series = buildSeries();
     const d = delta(series);
     const storage = DATA.files.reduce((s, f) => s + (Number(f.size) || 0), 0);
-    const favCount = DATA.favorites.length;
+    const favCount = DATA.favorites.length + (DATA.playlists?.length || 0);
     const memberCount = DATA.users.length;
     const sc = $('#sideCount');
     if (sc) sc.textContent = memberCount > 1 ? `${fmtNum(memberCount)} membres` : 'espace privé';
@@ -182,7 +183,7 @@
           <div class="card-head">
             <span class="ch-ic ic-red">${icon('flame')}</span>
             <h3>Tendances</h3>
-            <a class="link" href="/browse">${icon('trendingUp')}</a>
+            <a class="link" href="/community?tab=trending">${icon('trendingUp')}</a>
           </div>
           <div id="trendList"></div>
         </div>
@@ -194,7 +195,7 @@
           <div class="card-head">
             <span class="ch-ic ic-blue">${icon('bookmark')}</span>
             <h3>Mes collections</h3>
-            <a class="link" href="/files">Voir tout ${icon('arrowRight')}</a>
+            <a class="link" href="/collections">Voir tout ${icon('arrowRight')}</a>
           </div>
           <div class="coll-grid" id="collGrid"></div>
         </div>
