@@ -30,3 +30,30 @@ La racine du dépôt (`index.html` + `assets/` + `pages/` + `static/`) est dépl
 ## Note
 
 Le vrai code source `.tsx` d'origine n'est pas public (app générée sur Base44) ; `src/` est la reconstruction dé-minifiée la plus fidèle.
+
+## Variables d’environnement (Social Platform 2.0)
+
+Le serveur reste **sans dépendance npm** et fonctionne sans aucune clé externe. Ces variables sont optionnelles :
+
+| Variable | Rôle |
+| --- | --- |
+| `PORT` | Port d’écoute (par défaut `8080` ; un argument `node server.js 8098` est aussi accepté). |
+| `APP_URL` | URL publique utilisée dans les liens de réinitialisation de mot de passe (ex. `https://linkdrop-fr.onrender.com`). |
+| `RESEND_API_KEY` | Clé Resend pour envoyer les e-mails de réinitialisation. Sans cette clé, le serveur renvoie directement le lien/jeton dans la réponse API, utilisé par `/forgot-password`. |
+| `MAIL_FROM` | Expéditeur Resend (ex. `LinkDrop <noreply@mondomaine.fr>`). |
+| `AI_API_KEY` ou `OPENAI_API_KEY` | Clé d’une API compatible OpenAI pour l’assistant IA et le Creator Studio. Aucune clé n’est exposée au navigateur : les appels passent par `/api/social/ai`. |
+| `AI_API_BASE` | Base URL de l’API OpenAI-compatible (par défaut `https://api.openai.com/v1`). |
+| `AI_MODEL` | Modèle utilisé (par défaut `gpt-4o-mini`). |
+
+Sans `AI_API_KEY`/`OPENAI_API_KEY`, l’IA utilise un assistant local de secours pour la reformulation, les résumés, les idées de posts, les descriptions et le chat d’aide. L’historique est enregistré en base (`ai_history`).
+
+## Vérification locale
+
+```bash
+node --check server.js
+node --check social-server.js
+for f in custom/common.js custom/chat.js custom/hub.js custom/account.js custom/admin.js; do node --check "$f"; done
+node server.js 8098
+```
+
+Puis ouvrir `http://localhost:8098/chat`, `/feed`, `/explore`, `/search`, `/creator`, `/settings`, `/help`, `/status`, `/leaderboard`, `/admin` et `/forgot-password`. Le premier compte inscrit devient administrateur.

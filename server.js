@@ -8,6 +8,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { generateSiteHtml, applyAiEdit, deriveSiteTitle } = require('./ai-engine');
+const { createSocial } = require('./social-server');
 
 const PORT = Number(process.argv[2] || process.env.PORT || 8080);
 const APP_ID = '6b358c86fd23ee4b3e3d1fcc';
@@ -236,6 +237,12 @@ function notifyFollowers(user, t) {
   }
 }
 
+// --- Social Platform 2.0 (API /api/social/*, WebSocket /ws/social) ----------
+const social = createSocial({
+  db, q, authUser, sendJson, sendErr, readJson, rid, now, hashPassword, checkPassword,
+  notify, entPut, entAll, entGet, entDelete: entDel,
+});
+
 // --- helpers HTTP -----------------------------------------------------------
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -340,6 +347,11 @@ function canMutate(name, rec, user) {
 async function handleUserEntity(req, res, actor, sub, params) {
   if (!actor) return sendErr(res, 401, 'Authentication required');
   const all = () => q.allUsers.all().map(publicUser);
+  if (sub === 'me' && req.method === 'GET') {
+    const row = q.userById.get(actor.id);
+    if (!row) return sendErr(res, 404, 'User record not found', { code: 'not_found' });
+    return sendJson(res, 200, publicUser(row));
+  }
   if ((sub === 'v2/list' || sub === '') && req.method === 'GET') {
     const { out, total } = applyQuery(all(), params);
     const items = out.map(u => sanitizeForAnon('User', u, actor));
@@ -550,6 +562,7 @@ async function handleAuth(req, res, appId, action, params) {
     case 'register': {
       const { email, password, full_name } = body;
       if (!email || !password) return sendErr(res, 400, 'Email and password are required');
+      if (social.setting('registration_open', '1') === '0') return sendErr(res, 403, 'Les inscriptions sont temporairement fermées');
       if (q.userByEmail.get(String(email).toLowerCase())) return sendErr(res, 409, 'An account already exists for this email');
       const id = rid();
       // Le premier compte créé devient administrateur (panneau admin + modération).
@@ -558,7 +571,8 @@ async function handleAuth(req, res, appId, action, params) {
       q.putUser.run(id, String(email).toLowerCase(), hashPassword(password), JSON.stringify(data), 1);
       // Inscription par mot de passe : compte actif immédiatement, session ouverte.
       const user = publicUser(q.userById.get(id));
-      return sendJson(res, 200, { success: true, otp_required: false, password_breached: false, access_token: issueToken(id), user });
+      const token = issueToken(id); social.trackSession(id, token, req);
+      return sendJson(res, 200, { success: true, otp_required: false, password_breached: false, access_token: token, user });
     }
     case 'login': {
       const { email, password } = body;
@@ -567,15 +581,40 @@ async function handleAuth(req, res, appId, action, params) {
         return sendErr(res, 401, 'Invalid email or password');
       if (JSON.parse(row.data).suspended) return sendErr(res, 403, 'This account has been suspended');
       q.putUser.run(row.id, row.email, row.password_hash, row.data, 1);
-      return sendJson(res, 200, { access_token: issueToken(row.id), user: publicUser(row) });
+      const token = issueToken(row.id); social.trackSession(row.id, token, req);
+      return sendJson(res, 200, { access_token: token, user: publicUser(row) });
     }
-    case 'reset-password-request':
-      return sendJson(res, 200, { success: true, reset_token: 'local-reset' });
-    case 'reset-password': {
-      const { email, new_password } = body;
-      const row = q.userByEmail.get(String(email || '').toLowerCase());
-      if (row && new_password) q.putUser.run(row.id, row.email, hashPassword(new_password), row.data, 1);
+    case 'reset-password-request': {
+      const email = String(body.email || '').toLowerCase().trim();
+      const row = q.userByEmail.get(email);
+      if (row) {
+        const token = social.createResetToken(row.id);
+        const base = (process.env.APP_URL || `http://${req.headers.host || 'localhost'}`).replace(/\/$/, '');
+        const link = base + '/reset-password?token=' + token;
+        let sent = false;
+        if (process.env.RESEND_API_KEY) {
+          try {
+            const rr = await fetch('https://api.resend.com/emails', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.RESEND_API_KEY },
+              body: JSON.stringify({ from: process.env.MAIL_FROM || 'LinkDrop <onboarding@resend.dev>', to: email, subject: 'Réinitialiser votre mot de passe LinkDrop', text: `Lien de réinitialisation (valable 30 minutes) : ${link}` }),
+            });
+            sent = rr.ok;
+          } catch { }
+        }
+        if (!sent) return sendJson(res, 200, { success: true, reset_token: token, reset_url: link, delivery: 'direct' });
+      }
       return sendJson(res, 200, { success: true });
+    }
+    case 'reset-password': {
+      const token = body.token || body.reset_token;
+      const newPassword = body.new_password || body.password;
+      if (token) {
+        const r = social.consumeResetToken(token, newPassword);
+        if (r.error) return sendErr(res, 400, r.error);
+        return sendJson(res, 200, { success: true });
+      }
+      return sendErr(res, 400, 'Jeton de réinitialisation requis');
     }
     case 'change-password': {
       const user = authUser(req);
@@ -1204,6 +1243,13 @@ const server = http.createServer(async (req, res) => {
     const apiM = /^\/api\/apps\/([^/]+)\/(.+)$/.exec(p);
     if (apiM) {
       const [, appId, rest] = apiM;
+      if (appId === 'auth' && rest === 'logout') {
+        const to = params.from_url || '/';
+        try { new URL(to); res.writeHead(302, { location: to }); } catch { res.writeHead(302, { location: '/' }); }
+        const h = req.headers['authorization'] || ''; const m = /Bearer\s+(.+)/.exec(h);
+        if (m) { q.tokenDel.run(m[1]); social.dropSessionByToken(m[1]); }
+        return res.end();
+      }
       const entM = /^entities\/([^/]+)(?:\/(.*))?$/.exec(rest);
       if (entM) return await handleEntities(req, res, appId, entM[1], entM[2], params);
       if (rest.startsWith('auth/')) return await handleAuth(req, res, appId, rest.slice(5), params);
@@ -1221,13 +1267,9 @@ const server = http.createServer(async (req, res) => {
       if (rest.startsWith('payments')) return sendJson(res, 200, { enabled: false });
       return send(res, 404, 'Not found');
     }
-    // logout global : /api/apps/auth/logout?from_url=
-    if (p === '/api/apps/auth/logout') {
-      const to = params.from_url || '/';
-      try { new URL(to); res.writeHead(302, { location: to }); } catch { res.writeHead(302, { location: '/' }); }
-      const h = req.headers['authorization'] || ''; const m = /Bearer\s+(.+)/.exec(h);
-      if (m) q.tokenDel.run(m[1]);
-      return res.end();
+    // --- Social Platform 2.0 API ---------------------------------------------
+    if (p === '/api/social' || p.startsWith('/api/social/')) {
+      return await social.handle(req, res, p, params);
     }
 
     // --- fichiers uploadés (accès direct) ------------------------------------
@@ -1274,6 +1316,12 @@ const server = http.createServer(async (req, res) => {
     if (/^\/(community|collections|notifications|moderation)\/?$/.test(p) || /^\/u\/[^/]+\/?$/.test(p)) {
       return serveHtml(res, path.join(CUSTOM_DIR, 'social.html'));
     }
+    // Social Platform 2.0 — pages custom
+    if (p === '/chat' || p === '/chat/') return serveHtml(res, path.join(CUSTOM_DIR, 'chat.html'));
+    if (/^\/(feed|explore|search|creator|join)\/?$/.test(p) || p.startsWith('/join/')) return serveHtml(res, path.join(CUSTOM_DIR, 'hub.html'));
+    if (/^\/(settings|help|status|leaderboard)\/?$/.test(p)) return serveHtml(res, path.join(CUSTOM_DIR, 'account.html'));
+    if (p === '/admin' || p === '/admin/') return serveHtml(res, path.join(CUSTOM_DIR, 'admin.html'));
+    if (p === '/forgot-password' || p === '/reset-password') return serveHtml(res, path.join(CUSTOM_DIR, 'auth-reset.html'));
 
     // --- assets statiques -----------------------------------------------------
     if (p.startsWith('/assets/') || p.startsWith('/static/') || p === '/favicon.ico') {
@@ -1307,6 +1355,23 @@ const server = http.createServer(async (req, res) => {
 // upgrade WebSocket (chat)
 server.on('upgrade', (req, socket) => {
   const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  if (u.pathname === '/ws/social') {
+    const token = u.searchParams.get('token') || '';
+    const t = token ? q.tokenGet.get(token) : null;
+    const row = t ? q.userById.get(t.user_id) : null;
+    const data = row ? JSON.parse(row.data) : null;
+    if (!row || (data && data.suspended)) return socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    const key = req.headers['sec-websocket-key'];
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${crypto.createHash('sha1').update(key + WS_MAGIC).digest('base64')}\r\n\r\n`
+    );
+    const ws = new WsConn(socket);
+    social.attachWs(ws, { id: row.id, email: row.email, ...data });
+    return;
+  }
   const m = /^\/parties\/([^/]+)\/([^/?]+)/.exec(decodeURIComponent(u.pathname));
   if (!m) return socket.end('HTTP/1.1 404 Not Found\r\n\r\n');
   const [, actor, room] = m;

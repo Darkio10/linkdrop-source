@@ -84,6 +84,9 @@
     list: '<line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/><line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/><line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/>',
     edit: '<path d="M12 20h9"/><path d="M16.376 3.622a1 1 0 0 1 3.002 3.002L7.368 18.635a2 2 0 0 1-.855.506l-2.872.838a.5.5 0 0 1-.62-.62l.838-2.872a2 2 0 0 1 .506-.854z"/>',
     bookmarkPlus: '<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/><line x1="12" x2="12" y1="7" y2="13"/><line x1="15" x2="9" y1="10" y2="10"/>',
+    mail: '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',
+    loader: '<path d="M12 2v4"/><path d="m16.2 7.8 2.9-2.9"/><path d="M18 12h4"/><path d="m16.2 16.2 2.9 2.9"/><path d="M12 18v4"/><path d="m4.9 19.1 2.9-2.9"/><path d="M2 12h4"/><path d="m4.9 4.9 2.9 2.9"/>',
+    wand: '<path d="M15 4V2"/><path d="M15 16v-2"/><path d="M8 9h2"/><path d="M20 9h2"/><path d="M17.8 11.8 19 13"/><path d="M15 9h.01"/><path d="M17.8 6.2 19 5"/><path d="m3 21 9-9"/><path d="M12.2 6.2 11 5"/>',
   };
   function icon(name, cls = '') {
     const body = P[name] || P.grid;
@@ -111,6 +114,32 @@
       throw err;
     }
     return data;
+  }
+  async function social(path, opts = {}) {
+    const res = await fetch('/api/social/' + String(path).replace(/^\//, ''), {
+      ...opts,
+      headers: headers(opts.headers),
+    });
+    const ct = res.headers.get('content-type') || '';
+    const data = ct.includes('json') ? await res.json().catch(() => ({})) : await res.text();
+    if (!res.ok) {
+      const msg = (data && (data.message || data.detail)) || ('Erreur ' + res.status);
+      const err = new Error(msg);
+      err.status = res.status; err.data = data;
+      throw err;
+    }
+    return data;
+  }
+  async function uploadFile(file) {
+    const fd = new FormData();
+    fd.append('file', file);
+    const t = token();
+    const res = await fetch('/api/apps/' + APP_ID + '/integration-endpoints/Core/UploadFile', {
+      method: 'POST', headers: t ? { Authorization: 'Bearer ' + t } : {}, body: fd,
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(j.message || 'Échec du téléversement');
+    return { ...j, url: '/files/' + j.file_id };
   }
   async function listEntity(name, query = {}, extra = '') {
     const q = encodeURIComponent(JSON.stringify(query));
@@ -202,22 +231,29 @@
   const NAV = [
     { section: 'Workspace' },
     { id: 'dashboard', label: 'Dashboard', icon: 'home', href: '/dashboard' },
+    { id: 'chat', label: 'Chat', icon: 'message', href: '/chat' },
+    { id: 'feed', label: 'Feed', icon: 'layers', href: '/feed' },
+    { id: 'explore', label: 'Explorer', icon: 'globe', href: '/explore' },
+    { id: 'search', label: 'Recherche', icon: 'search', href: '/search' },
     { id: 'community', label: 'Communauté', icon: 'users', href: '/community' },
-    { id: 'browse', label: 'Rechercher', icon: 'search', href: '/browse' },
+    { id: 'collections', label: 'Collections', icon: 'bookmark', href: '/collections' },
+    { id: 'trending', label: 'Tendances', icon: 'flame', href: '/explore?tab=trending' },
+    { id: 'notifications', label: 'Notifications', icon: 'bell', href: '/notifications' },
     { id: 'transfers', label: 'Mes transferts', icon: 'send', href: '/transfers' },
     { id: 'files', label: 'Mes fichiers', icon: 'folder', href: '/files' },
-    { id: 'collections', label: 'Collections', icon: 'bookmark', href: '/collections' },
-    { id: 'trending', label: 'Tendances', icon: 'flame', href: '/community?tab=trending' },
-    { id: 'notifications', label: 'Notifications', icon: 'bell', href: '/notifications' },
     { id: 'imports', label: "Historique d'import", icon: 'link', href: '/imports' },
     { section: 'Création' },
     { id: 'studio', label: 'AI Studio', icon: 'sparkles', href: '/studio' },
+    { id: 'creator', label: 'Creator Studio', icon: 'chart', href: '/creator' },
     { id: 'hosting', label: 'Hébergement web', icon: 'globe', href: '/hosting' },
     { id: 'media', label: 'Media Manager', icon: 'image', href: '/media' },
     { id: 'assistant', label: 'Assistant IA', icon: 'bot', href: '/assistant' },
     { section: 'Compte' },
     { id: 'settings', label: 'Paramètres', icon: 'settings', href: '/settings' },
+    { id: 'help', label: 'Aide', icon: 'info', href: '/help' },
+    { id: 'status', label: 'Statut du service', icon: 'shieldCheck', href: '/status' },
     { id: 'moderation', label: 'Modération', icon: 'shield', href: '/moderation', adminOnly: true },
+    { id: 'admin', label: 'Administration', icon: 'wrench', href: '/admin', adminOnly: true },
   ];
 
   function brandSvg() {
@@ -250,7 +286,7 @@
           <button class="icon-btn menu-btn" id="menuBtn" aria-label="Menu">${icon('menu')}</button>
           <label class="search">
             ${icon('search')}
-            <input id="globalSearch" type="text" placeholder="Rechercher sur LinkDrop…" autocomplete="off"/>
+            <input id="globalSearch" type="text" placeholder="Recherche globale : membres, posts, salons, messages…" autocomplete="off"/>
             <span class="kbd">Ctrl K</span>
           </label>
           <div class="top-actions">
@@ -347,7 +383,7 @@
     gs.addEventListener('keydown', e => {
       if (e.key === 'Enter') {
         const q = gs.value.trim();
-        location.href = '/browse' + (q ? '?q=' + encodeURIComponent(q) : '');
+        location.href = '/search' + (q ? '?q=' + encodeURIComponent(q) : '');
       }
     });
     document.addEventListener('keydown', e => {
@@ -469,5 +505,5 @@
     </svg>`;
   }
 
-  window.LD = { $, $$, icon, api, listEntity, createEntity, updateEntity, deleteEntity, loadNotifications, serverFn, FN, esc, fmtBytes, fmtNum, timeAgo, initials, daysAgo, dayKey, toast, renderShell, openModal, sparkline, brandSvg, APP_ID };
+  window.LD = { $, $$, icon, api, social, uploadFile, listEntity, createEntity, updateEntity, deleteEntity, loadNotifications, serverFn, FN, esc, fmtBytes, fmtNum, timeAgo, initials, daysAgo, dayKey, toast, renderShell, openModal, sparkline, brandSvg, APP_ID };
 })();
