@@ -38,11 +38,11 @@ Le serveur reste **sans dépendance npm** et fonctionne sans aucune clé externe
 | Variable | Rôle |
 | --- | --- |
 | `PORT` | Port d’écoute (par défaut `8080` ; un argument `node server.js 8098` est aussi accepté). |
-| `AI_API_KEY` ou `OPENAI_API_KEY` | Clé d’une API compatible OpenAI pour l’assistant IA et le Creator Studio. Aucune clé n’est exposée au navigateur : les appels passent par `/api/social/ai`. |
-| `AI_API_BASE` | Base URL de l’API OpenAI-compatible (par défaut `https://api.openai.com/v1`). |
-| `AI_MODEL` | Modèle utilisé (par défaut `gpt-4o-mini`). |
+| `OPENROUTER_API_KEY` (prioritaire) ou `AI_API_KEY` / `OPENAI_API_KEY` | Clé du fournisseur (OpenRouter prioritaire). Aucune clé n’est exposée au navigateur : les appels passent par `/api/social/ai`. |
+| `AI_API_BASE` / `OPENROUTER_API_BASE` | Base URL (par défaut `https://openrouter.ai/api/v1` côté OpenRouter). |
+| `AI_MODEL` / `OPENROUTER_MODEL` | Modèle (par défaut `deepseek/deepseek-v4.1-flash-1214` côté OpenRouter). |
 
-Sans `AI_API_KEY`/`OPENAI_API_KEY`, l’IA utilise un assistant local de secours pour la reformulation, les résumés, les idées de posts, les descriptions et le chat d’aide. L’historique est enregistré en base (`ai_history`).
+Sans clé configurée, l’IA utilise un assistant local de secours pour la reformulation, les résumés, les idées de posts, les descriptions et le chat d’aide. L’historique est enregistré en base (`ai_history`).
 
 ## Variables d'environnement Render
 
@@ -52,8 +52,8 @@ Pour déployer sur Render (`linkdrop-fr`, service `srv-dcrc8sl9fdbs73b6dvj0`) co
 |---|---|
 | `OPENROUTER_API_KEY` | Clé OpenRouter (obtenue depuis `/data/data/com.termux/files/usr/tmp/opencode/openrouter.key`, droits 600 — **jamais** envoyée au navigateur). |
 | `AI_API_KEY` / `OPENAI_API_KEY` | Clé OpenAI compatible pour Creator Studio (si vous utilisez la compatibilité OpenRouter). |
-| `AI_API_BASE` | Base URL de l'API OpenAI-compatible (défaut `https://api.openai.com/v1`). |
-| `AI_MODEL` | Modèle par défaut `deepseek/deepseek-v4.1-flash-1214`. |
+| `AI_API_BASE` / `OPENROUTER_API_BASE` | Base URL (défaut `https://openrouter.ai/api/v1`). |
+| `AI_MODEL` / `OPENROUTER_MODEL` | Modèle par défaut `deepseek/deepseek-v4.1-flash-1214`. |
 | `DATA_DIR` | Répertoire persistant des données SQLite et uploadés (Render fournit `/var/data` s'il est monté, sinon `./data`). |
 | `DB_PATH` | Chemin de la base SQLite (`path.join(DATA_DIR, 'linkdrop.db')`). |
 | `PORT` | Port écoute (défaut `8080`, argument `node server.js 8098`). |
