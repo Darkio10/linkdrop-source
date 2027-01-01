@@ -15,14 +15,21 @@ const APP_ID = '6b358c86fd23ee4b3e3d1fcc';
 const ROOT = __dirname;
 const PUBLIC = fs.existsSync(path.join(ROOT, 'public')) ? path.join(ROOT, 'public') : ROOT;
 const CUSTOM_DIR = path.join(ROOT, 'custom'); // nouvelles pages dashboard + AI Studio
-const DATA_DIR = path.join(ROOT, 'data');
+// Données persistantes : DB_PATH / DATA_DIR explicites, sinon disque Render /var/data s'il est monté, sinon ./data.
+function pickDataDir() {
+  if (process.env.DATA_DIR) return path.resolve(process.env.DATA_DIR);
+  if (process.env.DB_PATH) return path.dirname(path.resolve(process.env.DB_PATH));
+  try { fs.accessSync('/var/data', fs.constants.W_OK); return '/var/data'; } catch {}
+  return path.join(ROOT, 'data');
+}
+const DATA_DIR = pickDataDir();
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 // ---------------------------------------------------------------------------
 // Base de données SQLite (fichier local)
 // ---------------------------------------------------------------------------
-const db = new DatabaseSync(path.join(DATA_DIR, 'linkdrop.db'));
+const db = new DatabaseSync(process.env.DB_PATH ? path.resolve(process.env.DB_PATH) : path.join(DATA_DIR, 'linkdrop.db'));
 db.exec(`
 CREATE TABLE IF NOT EXISTS entities (
   name TEXT NOT NULL,
