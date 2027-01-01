@@ -3,6 +3,7 @@
    Chat temps réel, communautés, réseau social, XP, DM, admin.
    Aucune dépendance externe : node:sqlite + HTTP + WebSocket brut.
    ============================================================ */
+const crypto = require('crypto');
 const ai = require('./ai-service');
 
 function createSocial(ctx) {
@@ -155,6 +156,14 @@ function createSocial(ctx) {
   CREATE TABLE IF NOT EXISTS post_collection_items (
     collection_id TEXT, post_id TEXT, added_at TEXT, PRIMARY KEY (collection_id, post_id)
   );
+  CREATE TABLE IF NOT EXISTS agent_activity (
+    id TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ok',
+    meta TEXT
+  );
   `);
 
   // Migrations légères pour les bases existantes
@@ -178,6 +187,13 @@ function createSocial(ctx) {
   const one = (sql, ...a) => db.prepare(sql).get(...a);
   const run = (sql, ...a) => db.prepare(sql).run(...a);
   const J = (v, d = {}) => { try { return JSON.parse(v); } catch { return d; } };
+  const safeJson = v => { try { return v ? JSON.parse(v) : null; } catch { return null; } };
+  const safeEqual = (a, b) => {
+    const A = Buffer.from(String(a || ''));
+    const B = Buffer.from(String(b || ''));
+    if (A.length !== B.length) return false;
+    return crypto.timingSafeEqual(A, B);
+  };
   const clean = (s, max = 500) => String(s ?? '').replace(/\u0000/g, '').trim().slice(0, max);
 
   // -------------------------------------------------------------------------
@@ -2308,6 +2324,48 @@ function createSocial(ctx) {
         { q: 'Qu’est-ce qu’une demande de message ?', a: 'Si vous ne suivez pas encore l’expéditeur, son premier message arrive dans Demandes dans le chat. Acceptez, refusez ou bloquez-la. Vous pouvez aussi autoriser tous les messages dans Paramètres → Confidentialité.' },
         { q: 'Comment bloquer un membre ?', a: 'Sur son profil public (/u/…), utilisez Bloquer ou Sourdine.' },
       ] });
+    }
+    // --- journal de l'agent (lecture publique, écriture par jeton serveur) ---
+    if (seg[0] === 'activity' && seg.length === 1 && method === 'GET') {
+      const limit = Math.max(1, Math.min(500, Number(params.limit) || 100));
+      const rows = all('SELECT * FROM agent_activity ORDER BY rowid DESC LIMIT ?', limit);
+      return sendJson(res, 200, { ok: true, activity: rows.map(r => ({ id: r.id, ts: r.ts, tool: r.tool, summary: r.summary, status: r.status, meta: safeJson(r.meta) })) });
+    }
+    if (seg[0] === 'activity' && seg.length === 1 && method === 'POST') {
+      const expected = process.env.ACTIVITY_TOKEN || '';
+      const token = String(req.headers['x-agent-token'] || '');
+      if (!expected || !safeEqual(token, expected)) return sendErr(res, 401, 'Jeton agent requis');
+      const b = await bodyFn();
+      const tool = String(b.tool || '').trim().slice(0, 80);
+      const summary = String(b.summary || '').trim().slice(0, 500);
+      if (!tool || !summary) return sendErr(res, 400, 'tool et summary sont requis');
+      const status = ['ok', 'error', 'warn'].includes(String(b.status)) ? String(b.status) : 'ok';
+      const id = rid();
+      run('INSERT INTO agent_activity (id, ts, tool, summary, status, meta) VALUES (?,?,?,?,?,?)', id, now(), tool, summary, status, b.meta ? JSON.stringify(b.meta).slice(0, 2000) : null);
+      return sendJson(res, 200, { ok: true, id });
+    }
+    if (seg[0] === 'activity' && seg[1] === 'stream' && method === 'GET') {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+        'access-control-allow-origin': '*',
+      });
+      let last = Number(params.since || 0) || 0;
+      const payload = r => ({ id: r.id, ts: r.ts, tool: r.tool, summary: r.summary, status: r.status, meta: safeJson(r.meta) });
+      const write = (event, data) => { try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch { /* ignore */ } };
+      write('snapshot', { activity: all('SELECT * FROM agent_activity ORDER BY rowid DESC LIMIT 50').reverse().map(payload) });
+      const timer = setInterval(() => {
+        if (res.destroyed || res.writableEnded) { clearInterval(timer); return; }
+        try {
+          const rows = all('SELECT * FROM agent_activity WHERE rowid > ? ORDER BY rowid ASC', last);
+          for (const r of rows) { last = Number(r.rowid); write('activity', payload(r)); }
+          res.write(': ping\n\n');
+        } catch (e) { clearInterval(timer); try { res.end(); } catch { /* ignore */ } }
+      }, 1000);
+      req.on('close', () => clearInterval(timer));
+      res.on('error', () => clearInterval(timer));
+      return;
     }
     return sendErr(res, 404, 'Route sociale inconnue');
   }
