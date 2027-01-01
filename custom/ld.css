@@ -1846,3 +1846,37 @@ body.ld-ai-page .fab, body.ld-ai-page .mini-chat { display:none !important; }
 @media (max-width:380px) {
   .aid-status-pill { max-width:150px; }
 }
+
+/* ============================================================
+   Refresh — effet de pression au clic (tous les boutons)
+   ============================================================ */
+.btn, .icon-btn, .rail-btn, .qa-btn, .cmt-accept-btn, .cmt-reply-btn,
+.pro-btn, .menu-btn, .comp-kind-btn, .avatar-btn, .ai-btn,
+.aid-hist-btn-mobile, .chat-send-btn, .aid-new-btn, .aid-sug,
+.aid-conv-btn, .aid-tab, button:not([disabled]), [role="button"] {
+  transition: transform .14s ease, filter .14s ease, box-shadow .14s ease;
+}
+.btn:active, .icon-btn:active, .rail-btn:active, .qa-btn:active,
+.cmt-accept-btn:active, .cmt-reply-btn:active, .pro-btn:active,
+.menu-btn:active, .comp-kind-btn:active, .avatar-btn:active, .ai-btn:active,
+.aid-hist-btn-mobile:active, .chat-send-btn:active, .aid-new-btn:active,
+.aid-sug:active, .aid-conv-btn:active, button:not([disabled]):active,
+[role="button"]:active {
+  transform: scale(0.96);
+  filter: brightness(0.92);
+}
+.btn:focus-visible, .icon-btn:focus-visible, .rail-btn:focus-visible,
+.qa-btn:focus-visible, .cmt-accept-btn:focus-visible, .cmt-reply-btn:focus-visible,
+.pro-btn:focus-visible, .menu-btn:focus-visible, .comp-kind-btn:focus-visible,
+.avatar-btn:focus-visible, .ai-btn:focus-visible, .aid-hist-btn-mobile:focus-visible,
+.chat-send-btn:focus-visible, .aid-new-btn:focus-visible, .aid-sug:focus-visible,
+.aid-conv-btn:focus-visible, button:focus-visible, [role="button"]:focus-visible {
+  outline: 2px solid var(--p-3);
+  outline-offset: 2px;
+}
+/* Légère mise à jour du design : hover doux sur les éléments principaux */
+.btn:hover:not(:active), .icon-btn:hover:not(:active), .rail-btn:hover:not(:active),
+.qa-btn:hover:not(:active), .chat-send-btn:hover:not(:active) {
+  transform: translateY(-1px);
+  box-shadow: 0 8px 24px -10px rgba(139,61,255,.45);
+}
