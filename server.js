@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { generateSiteHtml, applyAiEdit, deriveSiteTitle } = require('./ai-engine');
 const { createSocial } = require('./social-server');
+const ai = require('./ai-service');
 
 const PORT = Number(process.argv[2] || process.env.PORT || 8080);
 const APP_ID = '6b358c86fd23ee4b3e3d1fcc';
@@ -272,15 +273,59 @@ function readBody(req, limit = 600 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
-    req.on('data', c => { size += c.length; if (size > limit) { reject(new Error('body too large')); req.destroy(); } else chunks.push(c); });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    let done = false;
+    const fail = (status, message) => {
+      if (done) return;
+      done = true;
+      const err = new Error(message);
+      err.status = status;
+      reject(err);
+      // Continue de vider le flux pour permettre une réponse HTTP propre.
+      try { req.resume(); } catch { /* ignore */ }
+    };
+    req.on('data', c => {
+      if (done) return;
+      size += c.length;
+      if (size > limit) { fail(413, 'Requête trop volumineuse'); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => { if (done) return; done = true; resolve(Buffer.concat(chunks)); });
+    req.on('error', e => { if (done) return; done = true; reject(e); });
   });
 }
-async function readJson(req) {
-  const b = await readBody(req);
+async function readJson(req, limit = 4 * 1024 * 1024) {
+  const b = await readBody(req, limit);
   if (!b.length) return {};
   try { return JSON.parse(b.toString('utf8')); } catch { return {}; }
+}
+
+// --- limitation de débit simple en mémoire (Render : 1 instance) ------------
+const rateBuckets = new Map();
+function hitRateLimit(key, max, windowMs) {
+  const nowMs = Date.now();
+  let bucket = rateBuckets.get(key);
+  if (!bucket) { bucket = []; rateBuckets.set(key, bucket); }
+  while (bucket.length && bucket[0] <= nowMs - windowMs) bucket.shift();
+  if (bucket.length >= max) {
+    const retry = Math.max(1, Math.ceil((windowMs - (nowMs - bucket[0])) / 1000));
+    return { ok: false, retry };
+  }
+  bucket.push(nowMs);
+  if (rateBuckets.size > 10000) {
+    for (const [k, v] of rateBuckets) {
+      if (!v.length || v[v.length - 1] <= nowMs - 3600000) rateBuckets.delete(k);
+    }
+  }
+  return { ok: true, retry: 0 };
+}
+function clientIp(req) {
+  const xf = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return xf || req.socket?.remoteAddress || 'unknown';
+}
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function validEmail(v) {
+  const e = String(v || '').trim().toLowerCase();
+  return e.length <= 254 && EMAIL_RE.test(e) ? e : null;
 }
 
 // fichiers statiques
@@ -376,7 +421,7 @@ async function handleUserEntity(req, res, actor, sub, params) {
   }
   if (sub === 'count' && req.method === 'GET') return sendJson(res, 200, { count: all().length });
   if (sub === 'aggregate' && req.method === 'POST') {
-    const body = await readJson(req);
+    const body = await readJson(req, 600 * 1024 * 1024);
     const recs = applyQuery(all(), { q: body.query ? JSON.stringify(body.query) : null }).out;
     return sendJson(res, 200, { value: recs.length, count: recs.length });
   }
@@ -389,7 +434,7 @@ async function handleUserEntity(req, res, actor, sub, params) {
     if (actor.role !== 'admin') return sendErr(res, 403, 'Admin only');
     const row = q.userById.get(sub);
     if (!row) return sendErr(res, 404, 'User record not found', { code: 'not_found' });
-    const body = await readJson(req);
+    const body = await readJson(req, 600 * 1024 * 1024);
     const data = { ...JSON.parse(row.data) };
     for (const k of ['role', 'suspended', 'full_name', 'display_name', 'bio']) {
       if (body[k] !== undefined) data[k] = body[k];
@@ -439,7 +484,7 @@ async function handleEntities(req, res, appId, name, rest, params) {
   }
   // POST /entities/{name}/aggregate
   if (sub === 'aggregate' && req.method === 'POST') {
-    const body = await readJson(req);
+    const body = await readJson(req, 600 * 1024 * 1024);
     const recs = applyQuery(scoped(entAll(name)), { q: body.query ? JSON.stringify(body.query) : null }).out;
     const field = body.field || body.column;
     let value = 0;
@@ -453,35 +498,70 @@ async function handleEntities(req, res, appId, name, rest, params) {
   // POST /entities/{name}/bulk (bulkCreate) / PUT bulk (bulkUpdate)
   if (sub === 'bulk' && req.method === 'POST') {
     if (!user) return sendErr(res, 401, 'Authentication required');
-    const body = await readJson(req);
+    const body = await readJson(req, 600 * 1024 * 1024);
     const items = Array.isArray(body) ? body : body.records || [];
-    return sendJson(res, 200, items.map(r => entPut(name, { ...r, created_by_id: r.created_by_id ?? user.id })));
+    const out = [];
+    for (const r of items) {
+      const candidate = { ...r, id: r.id || rid(), created_by_id: user.role === 'admin' && r.created_by_id ? r.created_by_id : user.id };
+      if (!canMutate(name, candidate, user)) return sendErr(res, 403, 'You cannot create or modify this record');
+      out.push(entPut(name, candidate));
+    }
+    return sendJson(res, 200, out);
   }
   if (sub === 'bulk' && req.method === 'PUT') {
     if (!user) return sendErr(res, 401, 'Authentication required');
-    const body = await readJson(req);
+    const body = await readJson(req, 600 * 1024 * 1024);
     const items = Array.isArray(body) ? body : body.records || [];
-    return sendJson(res, 200, items.map(r => entPut(name, { ...entGet(name, r.id), ...r })));
+    const prepared = [];
+    for (const r of items) {
+      const existing = r && r.id ? entGet(name, r.id) : null;
+      if (!existing) {
+        const candidate = { ...r, id: r.id || rid(), created_by_id: user.role === 'admin' && r.created_by_id ? r.created_by_id : user.id };
+        if (!canMutate(name, candidate, user)) return sendErr(res, 403, 'You cannot create or modify this record');
+        prepared.push(candidate);
+        continue;
+      }
+      if (!canMutate(name, existing, user)) return sendErr(res, 403, 'You cannot modify this record');
+      const patch = { ...r, id: existing.id };
+      if (user.role !== 'admin') delete patch.created_by_id;
+      prepared.push({ ...existing, ...patch });
+    }
+    return sendJson(res, 200, prepared.map(rec => entPut(name, rec)));
   }
   // PATCH /entities/{name}/update-many
   if (sub === 'update-many' && req.method === 'PATCH') {
     if (!user) return sendErr(res, 401, 'Authentication required');
-    const body = await readJson(req);
+    const body = await readJson(req, 600 * 1024 * 1024);
     const recs = applyQuery(entAll(name), { q: body.query ? JSON.stringify(body.query) : null }).out;
-    recs.forEach(r => entPut(name, { ...r, ...body.data }));
-    return sendJson(res, 200, { updated: recs.length });
+    const data = { ...(body.data || {}) };
+    delete data.id;
+    if (user.role !== 'admin') delete data.created_by_id;
+    const allowed = recs.filter(r => canMutate(name, r, user));
+    if (recs.length && !allowed.length) return sendErr(res, 403, 'You cannot modify these records');
+    allowed.forEach(r => entPut(name, { ...r, ...data, id: r.id }));
+    return sendJson(res, 200, { updated: allowed.length });
   }
   // POST /entities/{name}/upsert
   if (sub === 'upsert' && req.method === 'POST') {
     if (!user) return sendErr(res, 401, 'Authentication required');
-    const body = await readJson(req);
+    const body = await readJson(req, 600 * 1024 * 1024);
     const recs = body.records || [];
     const key = body.key || 'id';
-    const out = recs.map(r => {
+    const prepared = [];
+    for (const r of recs) {
       const found = entAll(name).find(x => x[key] === r[key]);
-      return entPut(name, { ...(found || {}), ...r, id: found?.id || r.id, created_by_id: r.created_by_id ?? user.id });
-    });
-    return sendJson(res, 200, out);
+      if (found) {
+        if (!canMutate(name, found, user)) return sendErr(res, 403, 'You cannot modify this record');
+        const patch = { ...(found || {}), ...r, id: found.id };
+        if (user.role !== 'admin') delete patch.created_by_id;
+        prepared.push(patch);
+      } else {
+        const candidate = { ...r, id: r.id || rid(), created_by_id: user.role === 'admin' && r.created_by_id ? r.created_by_id : user.id };
+        if (!canMutate(name, candidate, user)) return sendErr(res, 403, 'You cannot create this record');
+        prepared.push(candidate);
+      }
+    }
+    return sendJson(res, 200, prepared.map(rec => entPut(name, rec)));
   }
   // GET /entities/{name}/me  (User)
   if (sub === 'me' && req.method === 'GET') {
@@ -499,7 +579,7 @@ async function handleEntities(req, res, appId, name, rest, params) {
     }
     if (req.method === 'POST') {
       if (!user) return sendErr(res, 401, 'Authentication required to create records');
-      const body = await readJson(req);
+      const body = await readJson(req, 600 * 1024 * 1024);
       // Unicité des relations sociales : un seul like / follow / favori par membre.
       if (name === 'Follow' || name === 'TransferLike') {
         const key = name === 'Follow' ? 'following_id' : 'transfer_id';
@@ -513,7 +593,9 @@ async function handleEntities(req, res, appId, name, rest, params) {
         if (dup) return sendJson(res, 200, dup);
         body.status = 'open';
       }
-      const rec = entPut(name, { ...body, created_by_id: body.created_by_id ?? user.id });
+      const candidate = { ...body, id: body.id || rid(), created_by_id: user.role === 'admin' && body.created_by_id ? body.created_by_id : user.id };
+      if (!canMutate(name, candidate, user)) return sendErr(res, 403, 'You cannot create this record');
+      const rec = entPut(name, candidate);
       if (name === 'Report') {
         for (const row of q.allUsers.all()) {
           const u = JSON.parse(row.data);
@@ -539,10 +621,16 @@ async function handleEntities(req, res, appId, name, rest, params) {
     }
     if (req.method === 'DELETE') { // deleteMany
       if (!user) return sendErr(res, 401, 'Authentication required');
-      const body = await readJson(req);
+      const body = await readJson(req, 600 * 1024 * 1024);
       const ids = Array.isArray(body) ? body : body.ids || [];
-      ids.forEach(id => entDel(name, id));
-      return sendJson(res, 200, { deleted: ids.length });
+      for (const id of ids) {
+        const rec = entGet(name, id);
+        if (!rec) continue;
+        if (!canMutate(name, rec, user)) return sendErr(res, 403, 'You cannot delete this record');
+      }
+      let deleted = 0;
+      ids.forEach(id => { if (entGet(name, id)) { entDel(name, id); deleted++; } });
+      return sendJson(res, 200, { deleted });
     }
   }
   // GET/PUT/DELETE /entities/{name}/{id}
@@ -554,8 +642,10 @@ async function handleEntities(req, res, appId, name, rest, params) {
     if (req.method === 'PUT') {
       if (!user) return sendErr(res, 401, 'Authentication required');
       if (!canMutate(name, rec, user)) return sendErr(res, 403, 'You cannot modify this record');
-      const body = await readJson(req);
-      return sendJson(res, 200, entPut(name, { ...rec, ...body, id: rec.id }));
+      const body = await readJson(req, 600 * 1024 * 1024);
+      const patch = { ...body, id: rec.id };
+      if (user.role !== 'admin') delete patch.created_by_id;
+      return sendJson(res, 200, entPut(name, { ...rec, ...patch }));
     }
     if (req.method === 'DELETE') {
       if (!user) return sendErr(res, 401, 'Authentication required');
@@ -571,26 +661,44 @@ async function handleEntities(req, res, appId, name, rest, params) {
 // Auth — /api/apps/{appId}/auth/*  et  /api/apps/auth/logout
 // ---------------------------------------------------------------------------
 async function handleAuth(req, res, appId, action, params) {
-  const body = req.method === 'POST' ? await readJson(req) : {};
+  const body = req.method === 'POST' ? await readJson(req, 600 * 1024 * 1024) : {};
   switch (action) {
     case 'register': {
-      const { email, password, full_name } = body;
+      const ip = clientIp(req);
+      const rl = hitRateLimit('register:' + ip, 20, 10 * 60 * 1000);
+      if (!rl.ok) { res.setHeader('Retry-After', String(rl.retry)); return sendErr(res, 429, 'Trop de tentatives d’inscription. Réessayez plus tard.'); }
+      const email = validEmail(body.email);
+      const password = typeof body.password === 'string' ? body.password : '';
+      const fullName = typeof body.full_name === 'string' ? body.full_name.trim().slice(0, 80) : '';
       if (!email || !password) return sendErr(res, 400, 'Email and password are required');
+      if (!email) return sendErr(res, 400, 'Adresse e-mail invalide');
+      if (password.length < 8) return sendErr(res, 400, 'Le mot de passe doit contenir au moins 8 caractères');
+      if (password.length > 200) return sendErr(res, 400, 'Mot de passe trop long');
       if (social.setting('registration_open', '1') === '0') return sendErr(res, 403, 'Les inscriptions sont temporairement fermées');
-      if (q.userByEmail.get(String(email).toLowerCase())) return sendErr(res, 409, 'An account already exists for this email');
+      if (q.userByEmail.get(email)) return sendErr(res, 409, 'An account already exists for this email');
       const id = rid();
       // Le premier compte créé devient administrateur (panneau admin + modération).
       const role = q.countUsers.get().n === 0 ? 'admin' : 'user';
-      const data = { full_name: full_name || '', display_name: full_name || String(email).split('@')[0], role };
-      q.putUser.run(id, String(email).toLowerCase(), hashPassword(password), JSON.stringify(data), 1);
+      const data = { full_name: fullName, display_name: fullName || email.split('@')[0], role };
+      q.putUser.run(id, email, hashPassword(password), JSON.stringify(data), 1);
       // Inscription par mot de passe : compte actif immédiatement, session ouverte.
       const user = publicUser(q.userById.get(id));
       const token = issueToken(id); social.trackSession(id, token, req);
       return sendJson(res, 200, { success: true, otp_required: false, password_breached: false, access_token: token, user });
     }
     case 'login': {
-      const { email, password } = body;
-      const row = q.userByEmail.get(String(email || '').toLowerCase());
+      const email = validEmail(body.email);
+      const password = typeof body.password === 'string' ? body.password : '';
+      const ip = clientIp(req);
+      const rlEmail = hitRateLimit('login:' + ip + ':' + (email || 'invalid'), 12, 5 * 60 * 1000);
+      const rlIp = hitRateLimit('login-ip:' + ip, 80, 5 * 60 * 1000);
+      if (!rlEmail.ok || !rlIp.ok) {
+        const retry = Math.max(rlEmail.retry, rlIp.retry);
+        res.setHeader('Retry-After', String(retry));
+        return sendErr(res, 429, 'Trop de tentatives de connexion. Réessayez dans quelques minutes.');
+      }
+      if (!email || !password) return sendErr(res, 400, 'Email and password are required');
+      const row = q.userByEmail.get(email);
       if (!row || !checkPassword(password, row.password_hash))
         return sendErr(res, 401, 'Invalid email or password');
       if (JSON.parse(row.data).suspended) return sendErr(res, 403, 'This account has been suspended');
@@ -603,6 +711,8 @@ async function handleAuth(req, res, appId, action, params) {
       if (!user) return sendErr(res, 401, 'Authentication required');
       const row = q.userById.get(user.id);
       const { current_password, new_password } = body;
+      if (typeof new_password !== 'string' || new_password.length < 8) return sendErr(res, 400, 'Le nouveau mot de passe doit contenir au moins 8 caractères');
+      if (new_password.length > 200) return sendErr(res, 400, 'Mot de passe trop long');
       if (!checkPassword(current_password, row.password_hash)) return sendErr(res, 400, 'Current password is incorrect');
       q.putUser.run(row.id, row.email, hashPassword(new_password), row.data, 1);
       return sendJson(res, 200, { success: true });
@@ -971,19 +1081,32 @@ const SERVER_FNS = {
       return { credits: row.credits, max: 1000000, cost: 10000 };
     },
   },
-  // assistantChat — page /assistant
+  // assistantChat — widget assistant (passerelle IA réelle si configurée)
   'a6a378b67df3177d96f618c09befb1f6130618816719d2b1b2361611c3785f3e': {
     method: 'POST', auth: false,
-    fn(d) {
-      const msgs = d.messages || [];
-      const last = msgs.slice(-1)[0];
-      const text = String(last?.content || last?.text || '').toLowerCase();
-      let reply = 'This is the local recreation of LinkDrop — there is no AI backend here, but I can still help. Try asking about transfers, imports, or links.';
-      if (/upload|send|file/.test(text)) reply = 'To send files: create an account, drop files on the home page, set a password/expiry if you want, then share the /t/ link. Up to 100 GB per file.';
-      else if (/import/.test(text)) reply = 'The Import page accepts links from SwissTransfer, MediaFire, Pixeldrain, WeTransfer, TransferNow, Wormhole and BiteBlob.';
-      else if (/password|expir|limit/.test(text)) reply = 'Transfers can be locked with a password, given an expiry date (default 7 days) and capped with a download limit.';
-      else if (/chat/.test(text)) reply = 'The Public chat page is a shared room — pick a name and write.';
-      return { reply, message: reply, threadId: d.threadId || rid(12) };
+    async fn(d, user, req) {
+      const msgs = [];
+      for (const m of Array.isArray(d.messages) ? d.messages.slice(-15) : []) {
+        if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+        const content = String(m.content || m.text || '').trim().slice(0, 4000);
+        if (content) msgs.push({ role: m.role, content });
+      }
+      const lastText = String(d.message || msgs.slice(-1)[0]?.content || '').trim();
+      if (!lastText && !msgs.length) { const e = new Error('Message requis'); e.status = 400; throw e; }
+      const cfg = ai.getConfig();
+      if (!cfg.configured) {
+        const e = new Error("Le service IA n'est pas configuré. Ajoutez OPENROUTER_API_KEY dans les variables d'environnement du serveur.");
+        e.status = 503; throw e;
+      }
+      const ip = clientIp(req || { headers: {} });
+      const rl = hitRateLimit('minichat:' + ip, 20, 60 * 1000);
+      if (!rl.ok) { const e = new Error('Trop de messages. Réessayez dans quelques secondes.'); e.status = 429; throw e; }
+      try {
+        const r = await ai.complete([{ role: 'system', content: ai.SYSTEM_PROMPT }, ...msgs.slice(-14)], { temperature: 0.6, maxTokens: 700 });
+        return { reply: r.content, message: r.content, provider: 'api', ai_provider: r.provider, model: r.model, threadId: d.threadId || rid(12) };
+      } catch (e) {
+        const err = new Error(e.message || 'Erreur du service IA'); err.status = e.status || 502; throw err;
+      }
     },
   },
   // submitSuggestion — SiteSuggestions
@@ -1140,6 +1263,24 @@ const AUTHED_ROUTES = ['/dashboard', '/transfers', '/files', '/favorites', '/imp
 
 const server = http.createServer(async (req, res) => {
   try {
+    // En-têtes de sécurité de base (sans casser la SPA ni les médias).
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    if (String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+    }
+    // CORS permissif (le frontend et le backend sont servis par le même serveur,
+    // mais l'API sociale peut être appelée depuis d'autres origines).
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      return res.end();
+    }
     const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     req.parsedUrl = u;
     const p = decodeURIComponent(u.pathname);
@@ -1164,6 +1305,8 @@ const server = http.createServer(async (req, res) => {
         'content-type': up.mime || 'application/octet-stream',
         'content-length': up.size,
         'content-disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "sandbox; default-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'unsafe-inline'",
       });
       return fs.createReadStream(up.path).pipe(res);
     }
@@ -1185,7 +1328,7 @@ const server = http.createServer(async (req, res) => {
     // --- actors : connection-token ------------------------------------------
     const actorM = /^\/api\/apps\/[^/]+\/actors\/([^/]+)\/connection-token$/.exec(p);
     if (actorM && req.method === 'POST') {
-      const body = await readJson(req);
+      const body = await readJson(req, 600 * 1024 * 1024);
       const host = req.headers.host || `localhost:${PORT}`;
       return sendJson(res, 200, {
         websocket_url: `ws://${host}/parties/${encodeURIComponent(actorM[1])}/${encodeURIComponent(body.room || 'public')}`,
@@ -1207,7 +1350,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'GET') {
         try { data = serovalDecodeBody(JSON.parse(params.payload || '{}')).data || {}; } catch { }
       } else {
-        const b = serovalDecodeBody(await readJson(req));
+        const b = serovalDecodeBody(await readJson(req, 600 * 1024 * 1024));
         data = b.data || {};
       }
       const user = authUser(req);
@@ -1256,7 +1399,14 @@ const server = http.createServer(async (req, res) => {
     // --- fichiers uploadés (accès direct) ------------------------------------
     if (p.startsWith('/files/') && req.method === 'GET') {
       const up = q.getUpload.get(path.basename(p));
-      if (up && fs.existsSync(up.path)) return serveFile(res, up.path);
+      if (up && fs.existsSync(up.path)) {
+        // Les fichiers envoyés par les membres ne doivent jamais exécuter de script
+        // sous l'origine du site (HTML/SVG malveillants neutralisés par sandbox CSP).
+        return serveFile(res, up.path, {
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "sandbox; default-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'unsafe-inline'",
+        });
+      }
       return send(res, 404, 'Not found');
     }
 
@@ -1279,11 +1429,12 @@ const server = http.createServer(async (req, res) => {
       return serveHtml(res, path.join(PUBLIC, 'pages/s_site.html'), { __SITEID__: id });
     }
 
-    // --- assets des nouvelles pages (dashboard / studio) --------------------
+    // --- assets des nouvelles pages (dashboard / studio / IA) ---------------
     if (p.startsWith('/custom/')) {
       const fp = path.join(CUSTOM_DIR, path.basename(p));
       if (!fp.startsWith(CUSTOM_DIR) || !fs.existsSync(fp)) return send(res, 404, 'Not found');
-      return serveFile(res, fp);
+      // Fichiers non hachés : revalidation à chaque visite pour éviter les vieux JS en cache.
+      return serveFile(res, fp, { 'cache-control': 'no-cache' });
     }
 
     // --- nouvelles pages custom (remplacent la coquille React) ---------------
@@ -1298,6 +1449,9 @@ const server = http.createServer(async (req, res) => {
       return serveHtml(res, path.join(CUSTOM_DIR, 'social.html'));
     }
     // Social Platform 2.0 — pages custom
+    if (p === '/ai' || p === '/ai/' || p === '/assistant' || p === '/assistant/') {
+      return serveHtml(res, path.join(CUSTOM_DIR, 'ai.html'));
+    }
     if (p === '/chat' || p === '/chat/') return serveHtml(res, path.join(CUSTOM_DIR, 'chat.html'));
     if (/^\/(feed|explore|search|creator|join|calendar)\/?$/.test(p) || p.startsWith('/join/')) return serveHtml(res, path.join(CUSTOM_DIR, 'hub.html'));
     if (/^\/(settings|help|status|leaderboard)\/?$/.test(p)) return serveHtml(res, path.join(CUSTOM_DIR, 'account.html'));
@@ -1305,8 +1459,11 @@ const server = http.createServer(async (req, res) => {
 
     // --- assets statiques -----------------------------------------------------
     if (p.startsWith('/assets/') || p.startsWith('/static/') || p === '/favicon.ico') {
-      const fp = path.join(PUBLIC, p);
-      if (!fp.startsWith(PUBLIC)) return send(res, 403, 'Forbidden');
+      if (p.includes('\0')) return send(res, 400, 'Bad request');
+      const rootDir = p === '/favicon.ico' ? PUBLIC : path.join(PUBLIC, p.startsWith('/assets/') ? 'assets' : 'static');
+      const fp = path.resolve(PUBLIC, '.' + p);
+      const allowed = p === '/favicon.ico' ? fp === path.join(PUBLIC, 'favicon.ico') : fp.startsWith(rootDir + path.sep);
+      if (!allowed) return send(res, 403, 'Forbidden');
       return serveFile(res, fp);
     }
 
@@ -1327,8 +1484,13 @@ const server = http.createServer(async (req, res) => {
     if (fs.existsSync(shell)) return serveHtmlWithBridge(res, shell);
     send(res, 404, 'Not found');
   } catch (e) {
-    console.error(e);
-    send(res, 500, 'Internal error');
+    const status = Number(e && e.status) || 500;
+    if (status >= 500) console.error(e);
+    if (!res.headersSent) {
+      sendJson(res, status, { message: status === 413 ? 'Requête trop volumineuse' : status >= 500 ? 'Erreur interne du serveur' : (e.message || 'Requête invalide') });
+    } else {
+      try { res.end(); } catch { /* ignore */ }
+    }
   }
 });
 
