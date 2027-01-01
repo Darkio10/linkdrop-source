@@ -1,4 +1,4 @@
-import { r as e } from "./dist-fQ_55YE0.js";
+import { r as e } from "./dist-C9x2Kq7m.js";
 var t = e();
 var n = {
   swisstransfer: {
