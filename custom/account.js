@@ -381,8 +381,8 @@
   function renderAiTab(body) {
     if (!AI_MSGS.length) AI_MSGS = [{ role: 'assistant', content: `Bonjour ${(ME.display_name || '').split(' ')[0]} 👋 Je suis l'assistant LinkDrop. Posez-moi une question sur les transferts, les communautés, la modération, l'AI Studio ou demandez-moi une idée de publication.` }];
     body.innerHTML = `<div class="card settings-card ai-full">
-      <div class="card-head-row"><h2>${icon('bot')} Assistant IA LinkDrop</h2><a class="btn btn-ghost btn-sm" href="/creator">${icon('sparkles')} Outils de rédaction</a></div>
-      <p class="muted">Réponses via la passerelle IA du serveur (<code>AI_API_KEY</code> / <code>OPENAI_API_KEY</code>) si configurée, sinon moteur local intégré. Vos clés ne sont jamais exposées dans le navigateur.</p>
+      <div class="card-head-row"><h2>${icon('bot')} Assistant IA LinkDrop</h2><a class="btn btn-primary btn-sm" href="/assistant">${icon('sparkles')} Ouvrir l'assistant complet</a></div>
+      <p class="muted">Réponses générées par la passerelle IA du serveur (OpenRouter, variable <code>OPENROUTER_API_KEY</code>). L'assistant complet propose l'historique des conversations, le streaming, le Markdown et les blocs de code. Votre clé n'est jamais exposée dans le navigateur.</p>
       <div class="ai-chat" id="aiChat"></div>
       <form class="ai-input-row" id="aiForm">
         <input class="input" id="aiInput" placeholder="Posez votre question…" autocomplete="off" maxlength="2000"/>

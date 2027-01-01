@@ -44,9 +44,26 @@ Le serveur reste **sans dépendance npm** et fonctionne sans aucune clé externe
 
 Sans `AI_API_KEY`/`OPENAI_API_KEY`, l’IA utilise un assistant local de secours pour la reformulation, les résumés, les idées de posts, les descriptions et le chat d’aide. L’historique est enregistré en base (`ai_history`).
 
+## Variables d'environnement Render
+
+Pour déployer sur Render (`linkdrop-fr`, service `srv-dcrc8sl9fdbs73b6dvj0`) configurez les variables suivantes dans l'interface Render :
+
+| Variable | Rôle |
+|---|---|
+| `OPENROUTER_API_KEY` | Clé OpenRouter (obtenue depuis `/data/data/com.termux/files/usr/tmp/opencode/openrouter.key`, droits 600 — **jamais** envoyée au navigateur). |
+| `AI_API_KEY` / `OPENAI_API_KEY` | Clé OpenAI compatible pour Creator Studio (si vous utilisez la compatibilité OpenRouter). |
+| `AI_API_BASE` | Base URL de l'API OpenAI-compatible (défaut `https://api.openai.com/v1`). |
+| `AI_MODEL` | Modèle par défaut `deepseek/deepseek-v4.1-flash-1214`. |
+| `DATA_DIR` | Répertoire persistant des données SQLite et uploadés (Render fournit `/var/data` s'il est monté, sinon `./data`). |
+| `DB_PATH` | Chemin de la base SQLite (`path.join(DATA_DIR, 'linkdrop.db')`). |
+| `PORT` | Port écoute (défaut `8080`, argument `node server.js 8098`). |
+| `BUILD_CMD` / `START_CMD` | Exécuter `node --check server.js && rm -f data/linkdrop.db` puis `node server.js <port>`. |
+| `REGION`, `BRANCH`, `ROOT_DIR` | Configurations Render (region, branche, répo). |
+
+Aucune clé n'est stockée dans le dépôt ; `openrouter.key` réside hors du dépôt à `/data/data/com.termux/files/usr/t/u...` (voir ci-dessus). Le serveur détecte automatiquement `DATA_DIR`/`DB_PATH` et choisit `/var/data` quand possible.
+
 ## Vérification locale
 
-```bash
 node --check server.js
 node --check social-server.js
 for f in custom/common.js custom/chat.js custom/hub.js custom/account.js custom/admin.js; do node --check "$f"; done

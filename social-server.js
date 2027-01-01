@@ -3,6 +3,8 @@
    Chat temps réel, communautés, réseau social, XP, DM, admin.
    Aucune dépendance externe : node:sqlite + HTTP + WebSocket brut.
    ============================================================ */
+const ai = require('./ai-service');
+
 function createSocial(ctx) {
   const { db, authUser, sendJson, sendErr, readJson, rid, now, hashPassword, checkPassword } = ctx;
   const q = ctx.q;
@@ -123,6 +125,17 @@ function createSocial(ctx) {
   CREATE TABLE IF NOT EXISTS ai_history (
     id TEXT PRIMARY KEY, user_id TEXT, task TEXT, prompt TEXT, response TEXT, created_at TEXT
   );
+  CREATE TABLE IF NOT EXISTS ai_conversations (
+    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT DEFAULT 'Nouvelle conversation',
+    provider TEXT DEFAULT '', model TEXT DEFAULT '', created_at TEXT, updated_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_ai_conv_user ON ai_conversations(user_id, updated_at);
+  CREATE TABLE IF NOT EXISTS ai_messages (
+    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    role TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', provider TEXT DEFAULT '',
+    model TEXT DEFAULT '', is_error INTEGER DEFAULT 0, created_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_ai_msg_conv ON ai_messages(conversation_id, created_at);
   CREATE TABLE IF NOT EXISTS nav_history (
     id TEXT PRIMARY KEY, user_id TEXT, path TEXT, title TEXT, kind TEXT, created_at TEXT
   );
@@ -1797,33 +1810,330 @@ function createSocial(ctx) {
     return sendErr(res, 404, 'Route admin inconnue');
   }
 
-  async function handleAi(req, res, user, bodyFn) {
-    const b = await bodyFn(); const task = clean(b.task || 'chat', 30); const text = clean(b.text || '', 4000);
-    const messages = Array.isArray(b.messages) ? b.messages.slice(-12).map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content || '').slice(0, 2000) })) : null;
-    const key = process.env.AI_API_KEY || process.env.OPENAI_API_KEY;
+  // -------------------------------------------------------------------------
+  // Assistant IA — OpenRouter / OpenAI compatible, conversations, streaming
+  // -------------------------------------------------------------------------
+  const AI_TASKS = new Set(['chat', 'rewrite', 'summarize', 'suggest_post', 'describe', 'community']);
+  const AI_TASK_PROMPTS = {
+    rewrite: 'Reformule le texte fourni pour qu’il soit plus clair, plus fluide et plus engageant, sans changer son sens.',
+    summarize: 'Résume le contenu fourni en points clés concis et utiles.',
+    suggest_post: 'Propose une idée de publication engageante pour LinkDrop à partir du sujet fourni.',
+    describe: 'Rédige une description courte et attrayante du contenu fourni.',
+    community: 'Donne des conseils concrets et actionnables pour animer la communauté décrite.',
+  };
+  const aiRate = new Map();
+  function checkAiRate(userId) {
+    const nowMs = Date.now();
+    let bucket = aiRate.get(userId);
+    if (!bucket) { bucket = []; aiRate.set(userId, bucket); }
+    while (bucket.length && bucket[0] < nowMs - 60000) bucket.shift();
+    if (bucket.length >= 30) {
+      const retry = Math.max(1, Math.ceil((60000 - (nowMs - bucket[0])) / 1000));
+      return { ok: false, retry };
+    }
+    bucket.push(nowMs);
+    // Nettoyage léger pour éviter que la Map grossisse indéfiniment.
+    if (aiRate.size > 5000) {
+      for (const [k, v] of aiRate) {
+        if (!v.length || v[v.length - 1] < nowMs - 60000) aiRate.delete(k);
+      }
+    }
+    return { ok: true };
+  }
+  function aiSendRateLimit(res, retry) {
+    res.setHeader('Retry-After', String(retry));
+    return sendErr(res, 429, `Trop de requêtes IA. Réessayez dans ${retry} seconde${retry > 1 ? 's' : ''}.`, { code: 'rate_limited', retry_after: retry });
+  }
+  function sanitizeAiMessages(input, maxItems = 20, maxChars = 6000) {
+    if (!Array.isArray(input)) return [];
+    const out = [];
+    let total = 0;
+    for (const m of input.slice(-maxItems)) {
+      if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+      const content = clean(m.content, maxChars);
+      if (!content) continue;
+      if (total + content.length > 24000) break;
+      total += content.length;
+      out.push({ role: m.role, content });
+    }
+    return out;
+  }
+  function aiConvOwned(id, userId) {
+    return one('SELECT * FROM ai_conversations WHERE id=? AND user_id=?', String(id || ''), userId);
+  }
+  function aiConvDto(row) {
+    if (!row) return null;
+    const count = one('SELECT COUNT(*) c FROM ai_messages WHERE conversation_id=?', row.id)?.c || 0;
+    return {
+      id: row.id, title: row.title || 'Nouvelle conversation',
+      provider: row.provider || '', model: row.model || '',
+      created_at: row.created_at, updated_at: row.updated_at,
+      message_count: count,
+    };
+  }
+  function aiMsgDto(row) {
+    return {
+      id: row.id, conversation_id: row.conversation_id, role: row.role,
+      content: row.content || '', provider: row.provider || '', model: row.model || '',
+      is_error: !!row.is_error, created_at: row.created_at,
+    };
+  }
+  function aiChatMessages(convId, limit = 40) {
+    return all('SELECT * FROM ai_messages WHERE conversation_id=? ORDER BY created_at ASC, rowid ASC', convId)
+      .slice(-limit)
+      .map(r => ({ role: r.role === 'assistant' ? 'assistant' : 'user', content: r.content }));
+  }
+  function aiSystemPrompt(user) {
+    const name = clean(user?.display_name || user?.full_name || '', 40);
+    return ai.SYSTEM_PROMPT + (name ? `\nL'utilisateur s'appelle ${name}.` : '');
+  }
+  function aiTitleFrom(text) {
+    const t = clean(String(text || '').replace(/\s+/g, ' '), 64);
+    return t || 'Nouvelle conversation';
+  }
+  function aiToError(e) {
+    if (e && e.name === 'AiError') return { status: e.status || 502, message: e.message, code: e.code, retry: e.retryAfter };
+    return { status: 502, message: 'Erreur du service IA.', code: 'ai_error', retry: null };
+  }
+
+  async function aiHandleConversationCollection(req, res, user, seg, bodyFn) {
+    const method = req.method;
+    if (seg.length === 1 && method === 'GET') {
+      const rows = all(`SELECT c.*, (SELECT COUNT(*) FROM ai_messages m WHERE m.conversation_id=c.id) message_count
+        FROM ai_conversations c WHERE c.user_id=? ORDER BY c.updated_at DESC LIMIT 100`, user.id);
+      return sendJson(res, 200, { conversations: rows.map(r => ({ ...aiConvDto(r), message_count: r.message_count })) });
+    }
+    if (seg.length === 1 && method === 'POST') {
+      const b = await bodyFn();
+      const title = clean(b.title || 'Nouvelle conversation', 80) || 'Nouvelle conversation';
+      const id = rid();
+      run('INSERT INTO ai_conversations (id,user_id,title,provider,model,created_at,updated_at) VALUES (?,?,?,?,?,?,?)',
+        id, user.id, title, '', '', now(), now());
+      return sendJson(res, 201, { conversation: aiConvDto(one('SELECT * FROM ai_conversations WHERE id=?', id)) });
+    }
+    const id = seg[1];
+    const conv = id ? aiConvOwned(id, user.id) : null;
+    if (!conv) return sendErr(res, 404, 'Conversation introuvable');
+    if (seg.length === 2 && method === 'GET') {
+      const msgs = all('SELECT * FROM ai_messages WHERE conversation_id=? ORDER BY created_at ASC, rowid ASC', conv.id).map(aiMsgDto);
+      return sendJson(res, 200, { conversation: aiConvDto(conv), messages: msgs });
+    }
+    if (seg.length === 2 && method === 'PATCH') {
+      const b = await bodyFn();
+      const title = clean(b.title, 80);
+      if (!title) return sendErr(res, 400, 'Titre requis');
+      run('UPDATE ai_conversations SET title=?, updated_at=? WHERE id=? AND user_id=?', title, now(), conv.id, user.id);
+      return sendJson(res, 200, { conversation: aiConvDto(one('SELECT * FROM ai_conversations WHERE id=?', conv.id)) });
+    }
+    if (seg.length === 2 && method === 'DELETE') {
+      run('DELETE FROM ai_messages WHERE conversation_id=? AND user_id=?', conv.id, user.id);
+      run('DELETE FROM ai_conversations WHERE id=? AND user_id=?', conv.id, user.id);
+      return sendJson(res, 200, { ok: true, deleted: conv.id });
+    }
+    return sendErr(res, 404, 'Route IA inconnue');
+  }
+
+  async function aiHandleLegacy(req, res, user, bodyFn) {
+    const b = await bodyFn();
+    const task = AI_TASKS.has(b.task) ? b.task : 'chat';
+    const text = clean(b.text || '', 4000);
+    const messages = sanitizeAiMessages(b.messages, 14, 2000);
+    const rl = checkAiRate(user.id);
+    if (!rl.ok) return aiSendRateLimit(res, rl.retry);
+    const cfg = ai.getConfig();
     let response = '';
     let provider = 'local';
-    if (key) {
+    let aiProvider = 'local';
+    let model = null;
+    if (cfg.configured) {
       try {
-        const base = (process.env.AI_API_BASE || 'https://api.openai.com/v1').replace(/\/$/, '');
-        const model = process.env.AI_MODEL || 'gpt-4o-mini';
-        const system = 'Tu es l’assistant de LinkDrop, une plateforme de partage et de communauté. Réponds en français, de façon claire et concise.';
-        const msgs = messages?.length ? [{ role: 'system', content: system }, ...messages] : [{ role: 'system', content: system }, { role: 'user', content: `Tâche: ${task}\n\n${text}` }];
-        const r = await fetch(base + '/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key }, body: JSON.stringify({ model, messages: msgs, temperature: 0.7, max_tokens: 500 }) });
-        if (r.ok) { const j = await r.json(); response = j.choices?.[0]?.message?.content?.trim() || ''; if (response) provider = 'api'; }
-      } catch { }
+        const sys = aiSystemPrompt(user) + (AI_TASK_PROMPTS[task] ? '\n\nTâche demandée : ' + AI_TASK_PROMPTS[task] : '');
+        const msgs = messages.length && task === 'chat'
+          ? [{ role: 'system', content: sys }, ...messages]
+          : [{ role: 'system', content: sys }, { role: 'user', content: text || (messages.filter(m => m.role === 'user').slice(-1)[0]?.content || '') }];
+        if (!text && !messages.length) return sendErr(res, 400, 'Message requis');
+        const r = await ai.complete(msgs, { temperature: 0.7, maxTokens: task === 'chat' ? 1400 : 900 });
+        response = r.content;
+        provider = 'api';
+        aiProvider = r.provider;
+        model = r.model;
+      } catch (e) {
+        const err = aiToError(e);
+        if (err.retry) res.setHeader('Retry-After', String(err.retry));
+        return sendErr(res, err.status, err.message, { code: err.code, retry_after: err.retry || undefined });
+      }
+    } else {
+      if (task === 'chat') {
+        return sendErr(res, 503, "Le service IA n'est pas configuré. Ajoutez OPENROUTER_API_KEY dans les variables d'environnement du serveur.", { code: 'not_configured' });
+      }
+      response = ai.localTaskReply(task, text, messages);
     }
-    if (!response) {
-      const t = (text || (messages ? messages.filter(m => m.role === 'user').slice(-1)[0]?.content : '') || '').trim();
-      if (task === 'rewrite') response = t ? `✨ Version améliorée :\n${t.replace(/\s+/g, ' ').replace(/^./, c => c.toUpperCase())}${/[.!?]$/.test(t) ? '' : '.'}\n\nPartagé sur LinkDrop — rejoignez la discussion !` : 'Écrivez un texte à reformuler.';
-      else if (task === 'summarize') response = t ? `📌 Résumé :\n• ${t.split(/(?<=[.!?])\s+/).slice(0, 4).map(s => s.trim()).filter(Boolean).join('\n• ')}` : 'Collez la conversation à résumer.';
-      else if (task === 'suggest_post') response = t ? `💡 Idée de publication :\n${t.slice(0, 120)}${t.length > 120 ? '…' : ''}\n\nAvez-vous déjà testé ? Partagez votre expérience en commentaire ! #LinkDrop #Communauté` : 'Donnez un sujet pour générer une idée de publication.';
-      else if (task === 'describe') response = t ? `Description :\n${t.replace(/\s+/g, ' ').slice(0, 200).replace(/^./, c => c.toUpperCase())} — à découvrir sur LinkDrop.` : 'Donnez un titre ou un sujet à décrire.';
-      else if (task === 'community') response = t ? `Conseil communauté : pour « ${t.slice(0, 60)} », créez des salons thématiques (annonces, entraide, entraide technique), épinglez les règles et nommez un modérateur.` : 'Décrivez votre communauté pour recevoir des conseils.';
-      else response = t ? `Je suis l’assistant LinkDrop. À propos de « ${t.slice(0, 100)} » : vérifiez les salons de votre communauté, publiez sur votre profil et utilisez la recherche globale pour retrouver contenus et membres. Configurez AI_API_KEY pour des réponses IA avancées.` : 'Comment puis-je vous aider ?';
+    run('INSERT INTO ai_history (id,user_id,task,prompt,response,created_at) VALUES (?,?,?,?,?,?)',
+      rid(), user.id, task, (text || messages.slice(-1)[0]?.content || '').slice(0, 500), response, now());
+    return sendJson(res, 200, { reply: response, provider, ai_provider: aiProvider, model });
+  }
+
+  async function aiHandleChat(req, res, user, bodyFn) {
+    const b = await bodyFn();
+    const temporary = !!b.temporary;
+    const regenerate = !!b.regenerate;
+    const wantsStream = b.stream !== false && (b.stream === true || String(req.headers.accept || '').includes('text/event-stream'));
+    const earlyMessage = clean(b.message ?? b.text ?? '', 8000);
+    if (!earlyMessage && !regenerate) return sendErr(res, 400, 'Message requis');
+    const rl = checkAiRate(user.id);
+    if (!rl.ok) return aiSendRateLimit(res, rl.retry);
+    const cfg = ai.getConfig();
+    if (!cfg.configured) {
+      return sendErr(res, 503, "Le service IA n'est pas configuré. Ajoutez OPENROUTER_API_KEY dans les variables d'environnement du serveur.", { code: 'not_configured' });
     }
-    run('INSERT INTO ai_history (id,user_id,task,prompt,response,created_at) VALUES (?,?,?,?,?,?)', rid(), user.id, task, text.slice(0, 500), response, now());
-    return sendJson(res, 200, { reply: response, provider });
+    let conv = null;
+    if (b.conversation_id) {
+      conv = aiConvOwned(b.conversation_id, user.id);
+      if (!conv) return sendErr(res, 404, 'Conversation introuvable');
+    }
+    if (regenerate && !conv) return sendErr(res, 400, 'Conversation requise pour régénérer');
+    if (!temporary && !conv) {
+      // La conversation est créée au premier message.
+      const id = rid();
+      run('INSERT INTO ai_conversations (id,user_id,title,provider,model,created_at,updated_at) VALUES (?,?,?,?,?,?,?)',
+        id, user.id, 'Nouvelle conversation', '', '', now(), now());
+      conv = one('SELECT * FROM ai_conversations WHERE id=?', id);
+    }
+    let message = earlyMessage;
+    let history = [];
+    let priorRows = [];
+    if (temporary) {
+      history = sanitizeAiMessages(b.messages, 20, 6000);
+      if (!regenerate) {
+        if (!message) return sendErr(res, 400, 'Message requis');
+        history.push({ role: 'user', content: message });
+      } else if (!history.length || history[history.length - 1].role !== 'user') {
+        return sendErr(res, 400, 'Aucun message à régénérer');
+      }
+    } else {
+      const rows = all('SELECT * FROM ai_messages WHERE conversation_id=? ORDER BY created_at ASC, rowid ASC', conv.id);
+      if (regenerate) {
+        let lastUser = null;
+        for (let i = rows.length - 1; i >= 0; i--) {
+          if (rows[i].role === 'user') { lastUser = rows[i]; break; }
+        }
+        if (!lastUser) return sendErr(res, 400, 'Aucun message utilisateur à régénérer');
+        message = lastUser.content || '';
+        // Supprime la (les) réponse(s) assistant postérieure(s) au dernier message utilisateur.
+        const idx = rows.findIndex(r => r.id === lastUser.id);
+        for (const r of rows.slice(idx + 1)) {
+          if (r.role === 'assistant') run('DELETE FROM ai_messages WHERE id=? AND user_id=?', r.id, user.id);
+        }
+        priorRows = rows.slice(0, idx + 1);
+      } else {
+        if (!message) return sendErr(res, 400, 'Message requis');
+        const isFirst = !rows.some(r => r.role === 'user');
+        run('INSERT INTO ai_messages (id,conversation_id,user_id,role,content,provider,model,is_error,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+          rid(), conv.id, user.id, 'user', message, '', '', 0, now());
+        if (isFirst || conv.title === 'Nouvelle conversation') {
+          run('UPDATE ai_conversations SET title=?, updated_at=? WHERE id=?', aiTitleFrom(message), now(), conv.id);
+        } else {
+          run('UPDATE ai_conversations SET updated_at=? WHERE id=?', now(), conv.id);
+        }
+        priorRows = rows.concat([one('SELECT * FROM ai_messages WHERE conversation_id=? AND user_id=? AND role=? ORDER BY rowid DESC LIMIT 1', conv.id, user.id, 'user')]);
+      }
+      history = priorRows.slice(-40).map(r => ({ role: r.role === 'assistant' ? 'assistant' : 'user', content: r.content }));
+    }
+
+    const providerMessages = [{ role: 'system', content: aiSystemPrompt(user) }, ...history].slice(-42);
+    const saveAssistant = (content, isError = 0, model = cfg.model) => {
+      if (temporary || !conv) return null;
+      const id = rid();
+      const t = now();
+      run('INSERT INTO ai_messages (id,conversation_id,user_id,role,content,provider,model,is_error,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+        id, conv.id, user.id, 'assistant', content, cfg.provider, model || cfg.model || '', isError ? 1 : 0, t);
+      run('UPDATE ai_conversations SET provider=?, model=?, updated_at=? WHERE id=?', cfg.provider, model || cfg.model || '', t, conv.id);
+      return aiMsgDto(one('SELECT * FROM ai_messages WHERE id=?', id));
+    };
+
+    if (!wantsStream) {
+      try {
+        const r = await ai.complete(providerMessages, { temperature: 0.7, maxTokens: 2048 });
+        const saved = saveAssistant(r.content, 0, r.model);
+        return sendJson(res, 200, {
+          ok: true, reply: r.content, conversation_id: conv?.id || null,
+          message: saved, provider: cfg.provider, model: r.model, usage: r.usage || null,
+        });
+      } catch (e) {
+        const err = aiToError(e);
+        if (err.retry) res.setHeader('Retry-After', String(err.retry));
+        return sendErr(res, err.status, err.message, { code: err.code, retry_after: err.retry || undefined });
+      }
+    }
+
+    // --- Streaming SSE -----------------------------------------------------
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      'connection': 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+    const sse = (event, data) => {
+      if (res.writableEnded) return;
+      try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch { /* client parti */ }
+    };
+    const ac = new AbortController();
+    let clientClosed = false;
+    const onClose = () => { if (!res.writableEnded) { clientClosed = true; ac.abort(); } };
+    res.on('close', onClose);
+    const ping = setInterval(() => { if (!res.writableEnded) { try { res.write(': ping\n\n'); } catch { /* ignore */ } } }, 15000);
+    sse('meta', { conversation_id: conv?.id || null, provider: cfg.provider, model: cfg.model });
+    let full = '';
+    let finalModel = cfg.model;
+    let usage = null;
+    try {
+      for await (const ev of ai.streamChat(providerMessages, { signal: ac.signal, temperature: 0.7, maxTokens: 2048 })) {
+        if (clientClosed) break;
+        if (ev.type === 'delta') {
+          full += ev.text;
+          sse('delta', { text: ev.text });
+        } else if (ev.type === 'done') {
+          finalModel = ev.model || finalModel;
+          usage = ev.usage || null;
+        }
+      }
+      let saved = null;
+      if (full.trim()) saved = saveAssistant(full, clientClosed ? 1 : 0, finalModel);
+      if (!clientClosed) {
+        sse('done', {
+          ok: true, conversation_id: conv?.id || null, message: saved,
+          provider: cfg.provider, model: finalModel, usage,
+        });
+      }
+    } catch (e) {
+      const err = aiToError(e);
+      let saved = null;
+      if (full.trim()) saved = saveAssistant(full, 1, finalModel);
+      if (!clientClosed && err.code !== 'aborted') {
+        sse('error', { message: err.message, code: err.code, retry_after: err.retry || null, conversation_id: conv?.id || null, message_saved: saved });
+      }
+    } finally {
+      clearInterval(ping);
+      res.removeListener('close', onClose);
+      if (!res.writableEnded) { try { res.end(); } catch { /* ignore */ } }
+    }
+  }
+
+  async function handleAi(req, res, user, tail, params, bodyFn) {
+    const seg = String(tail || '').split('/').filter(Boolean);
+    const method = req.method;
+    if (seg[0] === 'status' && seg.length === 1 && method === 'GET') {
+      return sendJson(res, 200, { ...ai.publicInfo(), conversations: one('SELECT COUNT(*) c FROM ai_conversations WHERE user_id=?', user.id).c });
+    }
+    if (seg[0] === 'conversations') {
+      return await aiHandleConversationCollection(req, res, user, seg, bodyFn);
+    }
+    if ((seg.length === 0 || (seg.length === 1 && seg[0] === 'chat')) && method === 'POST') {
+      if (seg.length === 0) return await aiHandleLegacy(req, res, user, bodyFn);
+      return await aiHandleChat(req, res, user, bodyFn);
+    }
+    return sendErr(res, 404, 'Route IA inconnue');
   }
 
   // -------------------------------------------------------------------------
@@ -1843,7 +2153,7 @@ function createSocial(ctx) {
     ensureProfile(user);
     ensureDefaultCommunity();
     if (!activeBan(DEFAULT_COMM, user.id)) ensureMember(DEFAULT_COMM, user.id);
-    const bodyFn = () => readJson(req).catch(() => ({}));
+    const bodyFn = () => readJson(req, 600 * 1024 * 1024).catch(() => ({}));
     const tail = seg.slice(1).join('/');
 
     if (seg[0] === 'bootstrap' && method === 'GET') {
@@ -1976,7 +2286,7 @@ function createSocial(ctx) {
         return sendJson(res, 200, { ok: true, community: communityDto(one('SELECT * FROM communities WHERE id=?', inv.community_id), user) });
       }
     }
-    if (seg[0] === 'ai' && method === 'POST') return await handleAi(req, res, user, bodyFn);
+    if (seg[0] === 'ai') return await handleAi(req, res, user, tail, params, bodyFn);
     if (seg[0] === 'admin') return await handleAdmin(req, res, user, tail, params, bodyFn);
     if (seg[0] === 'help' && method === 'GET') {
       return sendJson(res, 200, { topics: [

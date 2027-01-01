@@ -271,7 +271,7 @@
     '/explore': ['Explorer', 'explore'], '/search': ['Recherche globale', 'search'], '/creator': ['Creator Studio', 'creator'],
     '/community': ['Communauté', 'page'], '/collections': ['Collections', 'page'], '/notifications': ['Notifications', 'page'],
     '/transfers': ['Mes transferts', 'page'], '/files': ['Mes fichiers', 'page'], '/imports': ['Historique d\'import', 'page'],
-    '/studio': ['AI Studio', 'page'], '/media': ['Media Manager', 'page'], '/assistant': ['Assistant IA', 'page'],
+    '/studio': ['AI Studio', 'page'], '/media': ['Media Manager', 'page'], '/assistant': ['Assistant IA', 'page'], '/ai': ['Assistant IA', 'page'],
     '/settings': ['Paramètres', 'page'], '/help': ['Aide', 'page'], '/status': ['Statut du service', 'page'],
     '/leaderboard': ['Classement', 'page'], '/moderation': ['Modération', 'page'], '/admin': ['Administration', 'page'],
   };
@@ -494,22 +494,23 @@
     function addMsg(who, text) {
       const el = document.createElement('div');
       el.className = 'msg ' + who;
-      el.innerHTML = `<span class="m-av">${who === 'ai' ? icon('bot') : esc(initials(user?.display_name || 'M'))}</span><div class="bubble">${esc(text)}</div>`;
+      el.innerHTML = `<span class="m-av">${who === 'ai' ? icon('bot') : esc(initials(user?.display_name || 'M'))}</span><div class="bubble">${esc(text).replace(/\n/g, '<br>')}</div>`;
       body.appendChild(el); body.scrollTop = body.scrollHeight;
     }
     async function sendMsg() {
       const text = input.value.trim();
-      if (!text) return;
+      if (!text || send.disabled) return;
+      const history = $$('.msg', body).map(m => ({ role: m.classList.contains('me') ? 'user' : 'assistant', content: $('.bubble', m)?.textContent || '' }))
+        .filter(m => m.content && m.content !== '…');
       input.value = ''; addMsg('me', text);
       send.disabled = true;
       const wait = document.createElement('div'); wait.className = 'msg ai'; wait.innerHTML = `<span class="m-av">${icon('bot')}</span><div class="bubble">…</div>`;
       body.appendChild(wait); body.scrollTop = body.scrollHeight;
       try {
-        const history = $$('.msg', body).map(m => ({ role: m.classList.contains('me') ? 'user' : 'assistant', content: $('.bubble', m)?.textContent || '' }));
-        const r = await serverFn(FN.assistantChat, { messages: history.concat([{ role: 'user', content: text }]) });
+        const r = await social('ai/chat', { method: 'POST', body: JSON.stringify({ temporary: true, message: text, messages: history.slice(-14), stream: false }) });
         wait.remove(); addMsg('ai', r.reply || r.message || 'Je n’ai pas pu répondre.');
-      } catch (e) { wait.remove(); addMsg('ai', 'Erreur : ' + e.message); }
-      finally { send.disabled = false; }
+      } catch (e) { wait.remove(); addMsg('ai', 'Erreur : ' + (e.message || 'service indisponible')); }
+      finally { send.disabled = false; input.focus(); }
     }
     send.onclick = sendMsg;
     input.addEventListener('keydown', e => { if (e.key === 'Enter') sendMsg(); });
@@ -543,5 +544,5 @@
     </svg>`;
   }
 
-  window.LD = { $, $$, icon, api, social, uploadFile, listEntity, createEntity, updateEntity, deleteEntity, loadNotifications, serverFn, FN, esc, fmtBytes, fmtNum, timeAgo, initials, daysAgo, dayKey, toast, renderShell, openModal, sparkline, brandSvg, APP_ID, trackNav, autoTrack };
+  window.LD = { $, $$, icon, api, social, uploadFile, listEntity, createEntity, updateEntity, deleteEntity, loadNotifications, serverFn, FN, esc, fmtBytes, fmtNum, timeAgo, initials, daysAgo, dayKey, toast, renderShell, openModal, sparkline, brandSvg, APP_ID, trackNav, autoTrack, token, logout, loadUser };
 })();
