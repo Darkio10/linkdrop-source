@@ -2328,7 +2328,20 @@ function createSocial(ctx) {
     // --- journal de l'agent (lecture publique, écriture par jeton serveur) ---
     if (seg[0] === 'activity' && seg.length === 1 && method === 'GET') {
       const limit = Math.max(1, Math.min(500, Number(params.limit) || 100));
-      const rows = all('SELECT * FROM agent_activity ORDER BY rowid DESC LIMIT ?', limit);
+      // ?tool=git et ?status=warn ; filtre appliqué en JS sur les dernières lignes.
+      const rawTool = params.tool || params.by || '';
+      const rawStatus = params.status || '';
+
+      const tool = String(rawTool).trim().replace(/[%_\\]/g, '').slice(0, 80);
+      const status = String(rawStatus).trim().replace(/[%_\\]/g, '').slice(0, 20);
+      const allRows = all('SELECT * FROM agent_activity ORDER BY rowid DESC LIMIT ?', limit);
+      const rows = allRows.filter(r => {
+        const rt = String(r.tool || '');
+        const rs = String(r.status || '');
+        const matchTool = !tool || rt === tool || rt.toLowerCase().indexOf(tool.toLowerCase()) !== -1;
+        const matchStatus = !status || rs === status;
+        return matchTool && matchStatus;
+      });
       return sendJson(res, 200, { ok: true, activity: rows.map(r => ({ id: r.id, ts: r.ts, tool: r.tool, summary: r.summary, status: r.status, meta: safeJson(r.meta) })) });
     }
     if (seg[0] === 'activity' && seg.length === 1 && method === 'POST') {
@@ -2352,13 +2365,21 @@ function createSocial(ctx) {
         'access-control-allow-origin': '*',
       });
       let last = Number(params.since || 0) || 0;
+      const tool = clean(params.tool || '', 80);
+      const status = clean(params.status || '', 20);
+      const where = [];
+      if (tool) where.push("tool LIKE '%' || ? || '%'");
+      if (status) where.push('status = ?');
+      const whereSql = where.length ? ' AND ' + where.join(' AND ') : '';
+      const whereArgs = (tool ? [tool] : []).concat(status ? [status] : []);
       const payload = r => ({ id: r.id, ts: r.ts, tool: r.tool, summary: r.summary, status: r.status, meta: safeJson(r.meta) });
       const write = (event, data) => { try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch { /* ignore */ } };
-      write('snapshot', { activity: all('SELECT * FROM agent_activity ORDER BY rowid DESC LIMIT 50').reverse().map(payload) });
+      const baseWhere = where.length ? ' WHERE ' + where.join(' AND ') : '';
+      write('snapshot', { activity: all('SELECT * FROM agent_activity' + baseWhere + ' ORDER BY rowid DESC LIMIT 50', ...whereArgs).reverse().map(payload) });
       const timer = setInterval(() => {
         if (res.destroyed || res.writableEnded) { clearInterval(timer); return; }
         try {
-          const rows = all('SELECT * FROM agent_activity WHERE rowid > ? ORDER BY rowid ASC', last);
+          const rows = all('SELECT * FROM agent_activity WHERE rowid > ?' + whereSql + ' ORDER BY rowid ASC', last, ...whereArgs);
           for (const r of rows) { last = Number(r.rowid); write('activity', payload(r)); }
           res.write(': ping\n\n');
         } catch (e) { clearInterval(timer); try { res.end(); } catch { /* ignore */ } }

@@ -1338,53 +1338,6 @@ const server = http.createServer(async (req, res) => {
       return send(res, 404, 'Not found');
     }
 
-    // --- journal des actions de l'agent (public en lecture, jeton en écriture)
-    if (p === '/api/social/activity' && req.method === 'GET') {
-      const limit = Math.max(1, Math.min(500, Number(params.limit) || 100));
-      const rows = db.prepare('SELECT * FROM agent_activity ORDER BY rowid DESC LIMIT ?').all(limit);
-      return sendJson(res, 200, { ok: true, activity: rows.map(r => ({ id: r.id, ts: r.ts, tool: r.tool, summary: r.summary, status: r.status, meta: safeJson(r.meta) })) });
-    }
-    if (p === '/api/social/activity' && req.method === 'POST') {
-      const expected = process.env.ACTIVITY_TOKEN || '';
-      const token = String(req.headers['x-agent-token'] || '');
-      if (!expected || !safeEqual(token, expected)) return sendErr(res, 401, 'Jeton agent requis');
-      const b = await readJson(req, 1024 * 1024);
-      const tool = String(b.tool || '').trim().slice(0, 80);
-      const summary = String(b.summary || '').trim().slice(0, 500);
-      if (!tool || !summary) return sendErr(res, 400, 'tool et summary sont requis');
-      const status = ['ok', 'error', 'warn'].includes(String(b.status)) ? String(b.status) : 'ok';
-      const id = rid();
-      db.prepare('INSERT INTO agent_activity (id, ts, tool, summary, status, meta) VALUES (?,?,?,?,?,?)')
-        .run(id, now(), tool, summary, status, b.meta ? JSON.stringify(b.meta).slice(0, 2000) : null);
-      return sendJson(res, 200, { ok: true, id });
-    }
-    if (p === '/api/social/activity/stream' && req.method === 'GET') {
-      res.writeHead(200, {
-        'content-type': 'text/event-stream; charset=utf-8',
-        'cache-control': 'no-cache, no-transform',
-        connection: 'keep-alive',
-        'access-control-allow-origin': '*',
-      });
-      let last = Number(params.since || 0) || 0;
-      const payload = r => ({ id: r.id, ts: r.ts, tool: r.tool, summary: r.summary, status: r.status, meta: safeJson(r.meta) });
-      const write = (event, data) => { try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch { /* ignore */ } };
-      write('snapshot', { activity: db.prepare('SELECT * FROM agent_activity ORDER BY rowid DESC LIMIT 50').all().reverse().map(payload) });
-      const timer = setInterval(() => {
-        if (res.destroyed || res.writableEnded) { clearInterval(timer); return; }
-        try {
-          const rows = db.prepare('SELECT * FROM agent_activity WHERE rowid > ? ORDER BY rowid ASC').all(last);
-          for (const r of rows) { last = Number(r.rowid); write('activity', payload(r)); }
-          res.write(': ping\n\n');
-        } catch (e) {
-          clearInterval(timer);
-          try { res.end(); } catch { /* ignore */ }
-        }
-      }, 1000);
-      req.on('close', () => clearInterval(timer));
-      res.on('error', () => clearInterval(timer));
-      return;
-    }
-
     // --- logs / analytics (stub) --------------------------------------------
     if (p.startsWith('/api/app-logs/') || p.includes('/analytics/track')) {
       return sendJson(res, 200, { ok: true });

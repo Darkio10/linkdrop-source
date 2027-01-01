@@ -90,22 +90,21 @@
     }
   }
 
-  async function loadHistory() {
-    try {
-      const res = await fetch('/api/social/activity?limit=100', { cache: 'no-store' });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const data = await res.json();
-      state.items = Array.isArray(data.activity) ? data.activity : [];
-      render();
-      setConn(true);
-    } catch (e) {
-      setConn(false);
-    }
+  let es = null;
+  function streamUrl() {
+    return state.filter ? '/api/social/activity/stream?tool=' + encodeURIComponent(state.filter) : '/api/social/activity/stream';
+  }
+  function loadHistory() {
+    fetch('/api/social/activity?limit=100' + (state.filter ? '&tool=' + encodeURIComponent(state.filter) : ''), { cache: 'no-store' })
+      .then(res => { if (!res.ok) throw new Error('HTTP ' + res.status); return res.json(); })
+      .then(data => { state.items = Array.isArray(data.activity) ? data.activity : []; render(); setConn(true); })
+      .catch(() => setConn(false));
   }
 
   function connectStream() {
     if (typeof EventSource === 'undefined') { setConn(false); setTimeout(loadHistory, 4000); return; }
-    const es = new EventSource('/api/social/activity/stream');
+    if (es) { try { es.close(); } catch { /* ignore */ } es = null; }
+    es = new EventSource(streamUrl());
     es.addEventListener('open', () => setConn(true));
     es.addEventListener('snapshot', ev => {
       try {
@@ -117,7 +116,7 @@
     es.addEventListener('activity', ev => {
       try { add(JSON.parse(ev.data)); } catch { /* ignore */ }
     });
-    es.onerror = () => { setConn(false); es.close(); setTimeout(connectStream, 4000); };
+    es.onerror = () => { setConn(false); try { es.close(); } catch { /* ignore */ } es = null; setTimeout(connectStream, 4000); };
   }
 
   function init() {
@@ -140,7 +139,7 @@
     input.type = 'search';
     input.placeholder = 'Filtrer un outil… (ex. curl, git, node)';
     input.setAttribute('aria-label', 'Filtrer les actions');
-    input.addEventListener('input', () => { state.filter = input.value.trim().toLowerCase(); render(); });
+    input.addEventListener('input', () => { state.filter = input.value.trim().toLowerCase(); loadHistory(); connectStream(); });
     const clear = el('button', 'btn btn-ghost act-clear', 'Actualiser');
     clear.type = 'button';
     clear.addEventListener('click', () => { loadHistory(); connectStream(); });
