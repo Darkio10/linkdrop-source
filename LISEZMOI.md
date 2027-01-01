@@ -62,6 +62,12 @@ Pour déployer sur Render (`linkdrop-fr`, service `srv-dcrc8sl9fdbs73b6dvj0`) co
 
 Aucune clé n'est stockée dans le dépôt ; `openrouter.key` réside hors du dépôt à `/data/data/com.termux/files/usr/t/u...` (voir ci-dessus). Le serveur détecte automatiquement `DATA_DIR`/`DB_PATH` et choisit `/var/data` quand possible.
 
+## Assistant IA (OpenRouter)
+
+L’assistant (pages `/assistant`, `/ai`, chat du mini-chat, historique des conversations) passe par le module `ai-service.js` et les routes `/api/social/ai/*` (status, conversations, chat, streaming SSE). Le modèle par défaut est `deepseek/deepseek-v4.1-flash-1214` ; `reasoning: {exclude:true}` masque le champ de raisonnement.
+
+Les routes IA sont **accessibles sans compte** : sans token, elles utilisent un utilisateur « invité » (`guest`). Les conversations sont alors stockées sous cet utilisateur ; les routes sociales classiques (`/api/social/bootstrap`, etc.) conservent l’authentification.
+
 ## Vérification locale
 
 node --check server.js
