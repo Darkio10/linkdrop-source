@@ -305,7 +305,14 @@ function serveHtml(res, filePath, replacements = {}) {
 
 // Petit pont injecté dans l'ancienne SPA React : toute navigation client vers
 // /dashboard ou /studio(/...) recharge la page pour servir les nouvelles pages.
-const BRIDGE_SCRIPT = `<script>(function(){try{document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(!a)return;var u;try{u=new URL(a.getAttribute('href'),location.origin)}catch(_){return}if(u.origin!==location.origin)return;var p=u.pathname;if(p==='/dashboard'||p==='/dashboard/'||p==='/studio'||p==='/studio/'||/^\\/studio\\/[^/]+\\/?$/.test(p)||/^\\/(community|collections|notifications|moderation)\\/?$/.test(p)||/^\\/u\\/[^/]+\\/?$/.test(p)){e.preventDefault();e.stopPropagation();location.href=p+u.search+u.hash;}},true);}catch(_){}})();</script>`;
+const BRIDGE_SCRIPT = `<script>(function(){try{
+var BLOCKED={'/mfa':1,'/mfa/':1,'/forgot-password':1,'/forgot-password/':1,'/reset-password':1,'/reset-password/':1};
+function guard(){var p=location.pathname;if(BLOCKED[p]){location.replace('/login');return true;}return false;}
+guard();window.addEventListener('popstate',guard);
+try{var ps=history.pushState;history.pushState=function(){var r=ps.apply(this,arguments);guard();return r;};}catch(_){}
+var st=document.createElement('style');st.textContent='a[href="/forgot-password"],a[href="/forgot-password?"],a[href="/reset-password"],a[href="/mfa"]{display:none!important}';document.head.appendChild(st);
+document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(!a)return;var u;try{u=new URL(a.getAttribute('href'),location.origin)}catch(_){return}if(u.origin!==location.origin)return;var p=u.pathname;if(BLOCKED[p]){e.preventDefault();e.stopPropagation();location.href='/login';return;}if(p==='/dashboard'||p==='/dashboard/'||p==='/studio'||p==='/studio/'||/^\\/studio\\/[^/]+\\/?$/.test(p)||/^\\/(community|collections|notifications|moderation)\\/?$/.test(p)||/^\\/u\\/[^/]+\\/?$/.test(p)){e.preventDefault();e.stopPropagation();location.href=p+u.search+u.hash;}},true);
+}catch(_){}})();</script>`;
 function serveHtmlWithBridge(res, filePath, replacements = {}) {
   let html = fs.readFileSync(filePath, 'utf8');
   for (const [k, v] of Object.entries(replacements)) html = html.split(k).join(v);

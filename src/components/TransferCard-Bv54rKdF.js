@@ -6,7 +6,7 @@ import { t as a } from "./lock-DswfRq4G.js";
 import { t as o } from "./globe-BRnTkDEV.js";
 import { i as s, o as c, s as l } from "./file-utils-0_dYq5H5.js";
 import { n as u, t as d } from "./PlatformBadge-ei52cXk3.js";
-import { r as f } from "./dist-C9x2Kq7m.js";
+import { r as f } from "./dist-fQ_55YE0.js";
 var p = f();
 function m({
   transfer: f,

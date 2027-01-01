@@ -1,3 +1,3 @@
-import { Y as e } from "./index-K8mVq2Lp.js";
+import { Y as e } from "./index-1Vwntnli.js";
 var t = e;
 export { t as errorComponent };
