@@ -58,6 +58,7 @@
     ['security', 'Compte & sécurité', 'shield'],
     ['notifications', 'Notifications', 'bell'],
     ['privacy', 'Confidentialité', 'lock'],
+    ['history', 'Historique', 'clock'],
     ['appearance', 'Apparence', 'palette'],
     ['ai', 'Assistant IA', 'bot'],
   ];
@@ -88,6 +89,7 @@
     if (TAB === 'security') return renderSecurityTab(body);
     if (TAB === 'notifications') return renderNotificationsTab(body);
     if (TAB === 'privacy') return renderPrivacyTab(body);
+    if (TAB === 'history') return renderHistoryTab(body);
     if (TAB === 'appearance') return renderAppearanceTab(body);
     if (TAB === 'ai') return renderAiTab(body);
   }
@@ -254,6 +256,35 @@
     };
   }
 
+  /* ---------------- Historique de navigation ---------------- */
+  async function renderHistoryTab(body) {
+    body.innerHTML = `<div class="card settings-card">
+      <div class="card-head-row"><h2>${icon('clock')} Historique de navigation</h2><button class="btn btn-ghost btn-sm danger" id="histClear">${icon('trash')} Effacer l'historique</button></div>
+      <p class="muted">Retrouvez les pages que vous avez consultées récemment sur LinkDrop. L'historique reste privé et limité aux 200 dernières visites.</p>
+      <div id="histList" class="session-list"><div class="chat-loading">${icon('refresh')} Chargement…</div></div>
+    </div>`;
+    const load = async () => {
+      const el = $('#histList', body); if (!el) return;
+      try {
+        const r = await social('me/history?limit=80');
+        const list = r.history || [];
+        el.innerHTML = list.length ? list.map(h => `<div class="session-row hist-row"><span class="session-ic">${icon(historyIcon(h.kind))}</span><div class="session-meta"><b><a href="${esc(h.path)}">${esc(h.title || h.path)}</a></b><small>${esc(h.path)} · ${timeAgo(h.created_at)}</small></div><button class="icon-btn sm danger" data-histdel="${esc(h.id)}" title="Supprimer">${icon('x')}</button></div>`).join('') : `<div class="empty-state small"><div class="big">${icon('clock')}</div><h3>Aucune page visitée</h3><p>Votre historique se remplira au fil de votre navigation.</p></div>`;
+        $$('[data-histdel]', el).forEach(b => b.onclick = async () => {
+          try { await social('me/history/' + b.dataset.histdel, { method: 'DELETE' }); toast('Entrée supprimée'); load(); } catch (err) { fail(err); }
+        });
+      } catch (err) { el.innerHTML = `<small class="muted">${esc(err.message)}</small>`; }
+    };
+    const clear = $('#histClear', body);
+    if (clear) clear.onclick = async () => {
+      if (!confirm("Effacer tout votre historique de navigation ?")) return;
+      try { const r = await social('me/history', { method: 'DELETE' }); toast(`${r.cleared || 0} entrée(s) supprimée(s)`); load(); } catch (err) { fail(err); }
+    };
+    load();
+  }
+  function historyIcon(kind) {
+    return ({ chat: 'message', feed: 'layers', calendar: 'calendar', explore: 'globe', search: 'search', creator: 'edit', profile: 'user', invite: 'users', page: 'file' })[kind] || 'file';
+  }
+
   /* ---------------- Confidentialité ---------------- */
   function renderPrivacyTab(body) {
     body.innerHTML = `
@@ -262,6 +293,7 @@
         <label class="pref-row"><div><b>Compte privé</b><small>Seuls vos abonnés approuvés voient vos publications et vos listes d'abonnés. Les nouvelles demandes doivent être acceptées.</small></div><span class="switch"><input type="checkbox" id="pvPrivate" ${ME.is_private ? 'checked' : ''}/><i></i></span></label>
         <label class="pref-row"><div><b>Afficher mon statut en ligne</b><small>Les autres membres peuvent voir quand vous êtes en ligne dans le chat.</small></div><span class="switch"><input type="checkbox" id="pvOnline" ${PRIVACY.show_online !== false ? 'checked' : ''}/><i></i></span></label>
         <label class="pref-row"><div><b>Autoriser les messages privés</b><small>Les membres peuvent vous envoyer des messages directs.</small></div><span class="switch"><input type="checkbox" id="pvDm" ${PRIVACY.allow_dm !== false ? 'checked' : ''}/><i></i></span></label>
+        <label class="pref-row"><div><b>Qui peut m'écrire en premier ?</b><small>« Tous » : les messages arrivent directement. « Abonnements uniquement » : les autres arrivent dans Demandes de messages, que vous pouvez accepter, refuser ou bloquer.</small></div><select class="input input-sm" id="pvDmPolicy" style="max-width:260px"><option value="requests" ${PRIVACY.dm_policy !== 'open' ? 'selected' : ''}>Abonnements uniquement (demandes)</option><option value="open" ${PRIVACY.dm_policy === 'open' ? 'selected' : ''}>Tout le monde</option></select></label>
         <label class="pref-row"><div><b>Profil découvrable</b><small>Votre profil peut apparaître dans les suggestions et la recherche globale.</small></div><span class="switch"><input type="checkbox" id="pvDiscover" ${PRIVACY.discoverable !== false ? 'checked' : ''}/><i></i></span></label>
         <div class="form-actions"><button class="btn btn-primary" id="privacySave">${icon('check')} Enregistrer</button></div>
       </div>
@@ -280,7 +312,7 @@
         <div id="mutesList" class="session-list"><div class="chat-loading">${icon('refresh')} Chargement…</div></div>
       </div>`;
     $('#privacySave', body).onclick = async () => {
-      const privacy = { ...PRIVACY, show_online: $('#pvOnline', body).checked, allow_dm: $('#pvDm', body).checked, discoverable: $('#pvDiscover', body).checked };
+      const privacy = { ...PRIVACY, show_online: $('#pvOnline', body).checked, allow_dm: $('#pvDm', body).checked, discoverable: $('#pvDiscover', body).checked, dm_policy: $('#pvDmPolicy', body).value === 'open' ? 'open' : 'requests' };
       try {
         const r = await social('me', { method: 'PATCH', body: JSON.stringify({ is_private: $('#pvPrivate', body).checked, privacy }) });
         ME = { ...ME, ...r.user }; PRIVACY = { ...privacy, ...(r.user.privacy || {}) }; toast('Paramètres de confidentialité enregistrés');

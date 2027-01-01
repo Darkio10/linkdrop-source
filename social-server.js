@@ -22,9 +22,6 @@ function createSocial(ctx) {
     created_at TEXT, last_seen TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
-  CREATE TABLE IF NOT EXISTS password_resets (
-    token TEXT PRIMARY KEY, user_id TEXT, expires_at TEXT, used INTEGER DEFAULT 0
-  );
   CREATE TABLE IF NOT EXISTS communities (
     id TEXT PRIMARY KEY, name TEXT, slug TEXT, description TEXT DEFAULT '', banner TEXT DEFAULT '',
     icon TEXT DEFAULT '', visibility TEXT DEFAULT 'public', owner_id TEXT, created_at TEXT
@@ -118,11 +115,51 @@ function createSocial(ctx) {
     id TEXT PRIMARY KEY, community_id TEXT, title TEXT, description TEXT DEFAULT '',
     starts_at TEXT, created_by TEXT, created_at TEXT
   );
+  CREATE TABLE IF NOT EXISTS event_rsvps (
+    event_id TEXT, user_id TEXT, status TEXT DEFAULT 'going', created_at TEXT,
+    PRIMARY KEY (event_id, user_id)
+  );
   CREATE TABLE IF NOT EXISTS social_settings (key TEXT PRIMARY KEY, value TEXT);
   CREATE TABLE IF NOT EXISTS ai_history (
     id TEXT PRIMARY KEY, user_id TEXT, task TEXT, prompt TEXT, response TEXT, created_at TEXT
   );
+  CREATE TABLE IF NOT EXISTS nav_history (
+    id TEXT PRIMARY KEY, user_id TEXT, path TEXT, title TEXT, kind TEXT, created_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_nav_user ON nav_history(user_id, created_at);
+  CREATE TABLE IF NOT EXISTS community_roles (
+    id TEXT PRIMARY KEY, community_id TEXT, name TEXT, color TEXT DEFAULT '',
+    can_manage INTEGER DEFAULT 0, can_post INTEGER DEFAULT 1, created_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_croles_comm ON community_roles(community_id);
+  CREATE TABLE IF NOT EXISTS channel_permissions (
+    channel_id TEXT, target TEXT, can_view INTEGER DEFAULT 1, can_post INTEGER DEFAULT 1,
+    PRIMARY KEY (channel_id, target)
+  );
+  CREATE TABLE IF NOT EXISTS post_collections (
+    id TEXT PRIMARY KEY, user_id TEXT, name TEXT, description TEXT DEFAULT '', visibility TEXT DEFAULT 'private', created_at TEXT
+  );
+  CREATE TABLE IF NOT EXISTS post_collection_items (
+    collection_id TEXT, post_id TEXT, added_at TEXT, PRIMARY KEY (collection_id, post_id)
+  );
   `);
+
+  // Migrations légères pour les bases existantes
+  (function migrate() {
+    const ensureCol = (table, col, ddl) => {
+      try {
+        const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+        if (!cols.some(c => c.name === col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+      } catch { }
+    };
+    ensureCol('dm_members', 'request_state', "request_state TEXT DEFAULT 'accepted'");
+    ensureCol('posts', 'kind', "kind TEXT DEFAULT 'post'");
+    ensureCol('posts', 'accepted_comment_id', "accepted_comment_id TEXT");
+    ensureCol('community_members', 'custom_role_id', "custom_role_id TEXT");
+    ensureCol('events', 'ends_at', "ends_at TEXT");
+    ensureCol('events', 'location', "location TEXT DEFAULT ''");
+    try { run("UPDATE dm_members SET request_state='accepted' WHERE request_state IS NULL OR request_state=''"); } catch { }
+  })();
 
   const all = (sql, ...a) => db.prepare(sql).all(...a);
   const one = (sql, ...a) => db.prepare(sql).get(...a);
@@ -218,7 +255,7 @@ function createSocial(ctx) {
   }
 
   // -------------------------------------------------------------------------
-  // Sessions / reset mot de passe
+  // Sessions
   // -------------------------------------------------------------------------
   function trackSession(userId, token, req) {
     try {
@@ -229,23 +266,6 @@ function createSocial(ctx) {
     } catch { }
   }
   function dropSessionByToken(token) { try { run('DELETE FROM sessions WHERE token=?', token); } catch { } }
-  function createResetToken(userId) {
-    const token = rid() + rid();
-    run('INSERT OR REPLACE INTO password_resets (token,user_id,expires_at,used) VALUES (?,?,?,0)',
-      token, userId, new Date(Date.now() + 30 * 60 * 1000).toISOString());
-    return token;
-  }
-  function consumeResetToken(token, newPassword) {
-    if (!token || !newPassword || String(newPassword).length < 8) return { error: 'Mot de passe trop court (8 caractères minimum)' };
-    const r = one('SELECT * FROM password_resets WHERE token=?', token);
-    if (!r || r.used || new Date(r.expires_at) < new Date()) return { error: 'Lien de réinitialisation invalide ou expiré' };
-    const row = userRow(r.user_id);
-    if (!row) return { error: 'Compte introuvable' };
-    q.putUser.run(row.id, row.email, hashPassword(newPassword), row.data, 1);
-    run('UPDATE password_resets SET used=1 WHERE token=?', token);
-    run('DELETE FROM sessions WHERE user_id=?', row.id);
-    return { ok: true };
-  }
 
   // -------------------------------------------------------------------------
   // Hub WebSocket temps réel
@@ -331,24 +351,66 @@ function createSocial(ctx) {
   }
   function isGlobalAdmin(user) { return user && user.role === 'admin'; }
   function setting(key, def = '') { try { const r = one('SELECT value FROM social_settings WHERE key=?', key); return r ? r.value : def; } catch { return def; } }
+  function communityOwner(user, cid) { const c = one('SELECT owner_id FROM communities WHERE id=?', cid); return !!(c && user && c.owner_id === user.id); }
+  function customRoleOf(uid, cid) {
+    const m = cmember(cid, uid);
+    if (!m || !m.custom_role_id) return null;
+    return one('SELECT * FROM community_roles WHERE id=? AND community_id=?', m.custom_role_id, cid) || null;
+  }
+  function rolesOfCommunity(cid) { return all('SELECT * FROM community_roles WHERE community_id=? ORDER BY created_at ASC', cid); }
   function staffOf(user, cid, roles = ['owner', 'admin', 'moderator']) {
     if (!user) return false;
     if (isGlobalAdmin(user)) return true;
     const m = cmember(cid, user.id);
-    return !!(m && roles.includes(m.role));
+    if (!m) return false;
+    if (roles.includes(m.role)) return true;
+    if (roles.includes('moderator')) {
+      const cr = m.custom_role_id ? one('SELECT can_manage FROM community_roles WHERE id=? AND community_id=?', m.custom_role_id, cid) : null;
+      if (cr && cr.can_manage) return true;
+    }
+    return false;
+  }
+  function channelOverride(user, ch) {
+    if (!user) return null;
+    if (isGlobalAdmin(user) || communityOwner(user, ch.community_id)) return null;
+    const m = cmember(ch.community_id, user.id); if (!m) return null;
+    const targets = ['user:' + user.id];
+    if (m.custom_role_id) targets.push('role:' + m.custom_role_id);
+    targets.push('role:' + m.role);
+    for (const t of targets) {
+      const row = one('SELECT * FROM channel_permissions WHERE channel_id=? AND target=?', ch.id, t);
+      if (row) return row;
+    }
+    return null;
   }
   function canViewChannel(user, ch) {
     if (!user) return false;
+    if (isGlobalAdmin(user) || communityOwner(user, ch.community_id)) return true;
+    const ov = channelOverride(user, ch);
+    if (ov) return !!ov.can_view;
     if (ch.visibility !== 'private') return true;
-    return isGlobalAdmin(user) || !!chanMember(ch.id, user.id) || staffOf(user, ch.community_id);
+    const m = cmember(ch.community_id, user.id);
+    if (m && m.custom_role_id) {
+      const roleOv = one('SELECT * FROM channel_permissions WHERE channel_id=? AND target=?', ch.id, 'role:' + m.custom_role_id);
+      if (roleOv && roleOv.can_view) return true;
+    }
+    return !!chanMember(ch.id, user.id) || staffOf(user, ch.community_id);
   }
   function canPostChannel(user, ch) {
     if (!canViewChannel(user, ch)) return { ok: false, msg: 'Accès refusé à ce salon' };
-    if (isGlobalAdmin(user)) return { ok: true };
+    if (isGlobalAdmin(user) || communityOwner(user, ch.community_id)) return { ok: true };
     const m = cmember(ch.community_id, user.id);
     if (!m) return { ok: false, msg: 'Rejoignez la communauté pour écrire' };
     const ban = activeBan(ch.community_id, user.id);
     if (ban) return { ok: false, msg: 'Vous êtes banni de cette communauté' };
+    const ov = channelOverride(user, ch);
+    if (ov) {
+      if (!ov.can_view) return { ok: false, msg: 'Accès refusé à ce salon' };
+      if (!ov.can_post) return { ok: false, msg: 'Vous ne pouvez pas écrire dans ce salon' };
+      return { ok: true };
+    }
+    const cr = m.custom_role_id ? one('SELECT * FROM community_roles WHERE id=? AND community_id=?', m.custom_role_id, ch.community_id) : null;
+    if (cr && !cr.can_post) return { ok: false, msg: 'Votre rôle ne permet pas de publier ici' };
     if (ch.visibility === 'private' && !chanMember(ch.id, user.id) && !staffOf(user, ch.community_id)) return { ok: false, msg: 'Salon privé' };
     return { ok: true };
   }
@@ -359,6 +421,7 @@ function createSocial(ctx) {
       id: row.id, name: row.name, slug: row.slug, description: row.description, banner: row.banner,
       icon: row.icon, visibility: row.visibility, owner_id: row.owner_id, created_at: row.created_at,
       member_count: memberCount, joined: !!m, role: m?.role || null,
+      custom_role: m?.custom_role_id ? (() => { const cr = one('SELECT id,name,color,can_manage,can_post FROM community_roles WHERE id=?', m.custom_role_id); return cr || null; })() : null,
       banned: viewer ? !!activeBan(row.id, viewer.id) : false,
       can_manage: viewer ? staffOf(viewer, row.id) : false,
     };
@@ -445,7 +508,7 @@ function createSocial(ctx) {
     if (seg.length === 1 && method === 'GET') {
       if (cRow.visibility === 'private' && !cmember(cid, user.id) && !isGlobalAdmin(user)) return sendErr(res, 403, 'Communauté privée');
       const members = all('SELECT cm.*, sp.display_name, sp.avatar, sp.status, sp.xp FROM community_members cm LEFT JOIN social_profiles sp ON sp.user_id=cm.user_id WHERE cm.community_id=? ORDER BY CASE cm.role WHEN \'owner\' THEN 0 WHEN \'admin\' THEN 1 WHEN \'moderator\' THEN 2 ELSE 3 END, cm.joined_at', cid)
-        .map(m => ({ user_id: m.user_id, role: m.role, joined_at: m.joined_at, display_name: m.display_name || 'Membre', avatar: m.avatar || '', status: m.status || '' }));
+        .map(m => ({ user_id: m.user_id, role: m.role, custom_role_id: m.custom_role_id || null, custom_role: m.custom_role_id ? (one('SELECT id,name,color,can_manage,can_post FROM community_roles WHERE id=?', m.custom_role_id) || null) : null, joined_at: m.joined_at, display_name: m.display_name || 'Membre', avatar: m.avatar || '', status: m.status || '' }));
       const channels = all('SELECT * FROM channels WHERE community_id=? ORDER BY position, created_at', cid).filter(c => canViewChannel(user, c)).map(c => channelDto(c, user));
       const invites = staffOf(user, cid) ? all('SELECT * FROM community_invites WHERE community_id=? ORDER BY created_at DESC LIMIT 10', cid) : [];
       const bans = staffOf(user, cid) ? all('SELECT * FROM community_bans WHERE community_id=?', cid) : [];
@@ -470,6 +533,7 @@ function createSocial(ctx) {
       }
       run('DELETE FROM channels WHERE community_id=?', cid); run('DELETE FROM community_members WHERE community_id=?', cid);
       run('DELETE FROM community_bans WHERE community_id=?', cid); run('DELETE FROM community_invites WHERE community_id=?', cid);
+      run('DELETE FROM event_rsvps WHERE event_id IN (SELECT id FROM events WHERE community_id=?)', cid);
       run('DELETE FROM events WHERE community_id=?', cid); run('DELETE FROM communities WHERE id=?', cid);
       logMod(user.id, 'delete_community', 'community', cid, cRow.name);
       return sendJson(res, 200, { ok: true });
@@ -522,19 +586,65 @@ function createSocial(ctx) {
       if (visibility === 'private' && Array.isArray(b.members)) for (const uid of b.members.slice(0, 100)) if (cmember(cid, uid)) run('INSERT OR IGNORE INTO channel_members (channel_id,user_id,role,added_at) VALUES (?,?,?,?)', id, uid, 'member', now());
       return sendJson(res, 201, { channel: channelDto(one('SELECT * FROM channels WHERE id=?', id), user) });
     }
+    // Rôles personnalisés de la communauté
+    if (seg[1] === 'roles' && seg.length === 2 && method === 'GET') {
+      return sendJson(res, 200, { roles: rolesOfCommunity(cid) });
+    }
+    if (seg[1] === 'roles' && seg.length === 2 && method === 'POST') {
+      if (!staffOf(user, cid, ['owner', 'admin'])) return sendErr(res, 403, 'Permission refusée');
+      const b = await bodyFn(); const name = clean(b.name, 30);
+      if (name.length < 2) return sendErr(res, 400, 'Nom du rôle trop court');
+      if (one('SELECT 1 x FROM community_roles WHERE community_id=? AND lower(name)=lower(?)', cid, name)) return sendErr(res, 409, 'Ce rôle existe déjà');
+      const id = rid();
+      run('INSERT INTO community_roles (id,community_id,name,color,can_manage,can_post,created_at) VALUES (?,?,?,?,?,?,?)',
+        id, cid, name, /^#[0-9a-fA-F]{3,8}$/.test(String(b.color || '')) ? b.color : '#7c3aed', b.can_manage ? 1 : 0, b.can_post === false ? 0 : 1, now());
+      return sendJson(res, 201, { role: one('SELECT * FROM community_roles WHERE id=?', id) });
+    }
+    if (seg[1] === 'roles' && seg[2] && method === 'PATCH') {
+      if (!staffOf(user, cid, ['owner', 'admin'])) return sendErr(res, 403, 'Permission refusée');
+      const rol = one('SELECT * FROM community_roles WHERE id=? AND community_id=?', seg[2], cid);
+      if (!rol) return sendErr(res, 404, 'Rôle introuvable');
+      const b = await bodyFn();
+      const name = b.name !== undefined ? clean(b.name, 30) : rol.name;
+      if (name.length < 2) return sendErr(res, 400, 'Nom du rôle trop court');
+      run('UPDATE community_roles SET name=?, color=?, can_manage=?, can_post=? WHERE id=?',
+        name, b.color !== undefined && /^#[0-9a-fA-F]{3,8}$/.test(String(b.color)) ? b.color : rol.color,
+        b.can_manage !== undefined ? (b.can_manage ? 1 : 0) : rol.can_manage,
+        b.can_post !== undefined ? (b.can_post ? 1 : 0) : rol.can_post, rol.id);
+      return sendJson(res, 200, { role: one('SELECT * FROM community_roles WHERE id=?', rol.id) });
+    }
+    if (seg[1] === 'roles' && seg[2] && method === 'DELETE') {
+      if (!staffOf(user, cid, ['owner', 'admin'])) return sendErr(res, 403, 'Permission refusée');
+      const rol = one('SELECT * FROM community_roles WHERE id=? AND community_id=?', seg[2], cid);
+      if (!rol) return sendErr(res, 404, 'Rôle introuvable');
+      run('UPDATE community_members SET custom_role_id=NULL WHERE community_id=? AND custom_role_id=?', cid, rol.id);
+      for (const ch of all('SELECT id FROM channels WHERE community_id=?', cid)) run('DELETE FROM channel_permissions WHERE channel_id=? AND target=?', ch.id, 'role:' + rol.id);
+      run('DELETE FROM community_roles WHERE id=?', rol.id);
+      return sendJson(res, 200, { ok: true });
+    }
     if (seg[1] === 'members' && seg[2] && seg[3] === 'role' && method === 'POST') {
-      const target = seg[2]; const { role } = await bodyFn();
+      const target = seg[2]; const b = await bodyFn();
       const my = cmember(cid, user.id);
       const allowedRoles = ['admin', 'moderator', 'member'];
-      if (!allowedRoles.includes(role)) return sendErr(res, 400, 'Rôle invalide');
-      if (role === 'admin' && cRow.owner_id !== user.id && !isGlobalAdmin(user)) return sendErr(res, 403, 'Seul le propriétaire nomme les admins');
       if (!staffOf(user, cid, ['owner', 'admin'])) return sendErr(res, 403, 'Permission refusée');
       const tm = cmember(cid, target); if (!tm) return sendErr(res, 404, 'Membre introuvable');
       if (tm.role === 'owner') return sendErr(res, 403, 'Impossible de modifier le propriétaire');
       if (my && my.role === 'admin' && tm.role === 'admin' && target !== user.id) return sendErr(res, 403, 'Permission refusée');
-      run('UPDATE community_members SET role=? WHERE community_id=? AND user_id=?', role, cid, target);
-      logMod(user.id, 'set_role', 'user', target, cid + ':' + role);
-      return sendJson(res, 200, { ok: true, role });
+      let role = tm.role;
+      if (b.role !== undefined) {
+        role = b.role;
+        if (!allowedRoles.includes(role)) return sendErr(res, 400, 'Rôle invalide');
+        if (role === 'admin' && cRow.owner_id !== user.id && !isGlobalAdmin(user)) return sendErr(res, 403, 'Seul le propriétaire nomme les admins');
+      }
+      let customRoleId = tm.custom_role_id || null;
+      if (b.custom_role_id !== undefined) {
+        customRoleId = b.custom_role_id ? clean(b.custom_role_id, 60) : null;
+        if (customRoleId && !one('SELECT 1 x FROM community_roles WHERE id=? AND community_id=?', customRoleId, cid)) return sendErr(res, 400, 'Rôle personnalisé introuvable');
+      }
+      run('UPDATE community_members SET role=?, custom_role_id=? WHERE community_id=? AND user_id=?', role, customRoleId, cid, target);
+      logMod(user.id, 'set_role', 'user', target, cid + ':' + role + (customRoleId ? ':' + customRoleId : ''));
+      const cr = customRoleId ? one('SELECT id,name,color,can_manage,can_post FROM community_roles WHERE id=?', customRoleId) : null;
+      return sendJson(res, 200, { ok: true, role, custom_role_id: customRoleId, custom_role: cr });
     }
     if (seg[1] === 'members' && seg[2] && seg[3] === 'kick' && method === 'POST') {
       if (!staffOf(user, cid)) return sendErr(res, 403, 'Permission refusée');
@@ -574,6 +684,37 @@ function createSocial(ctx) {
     if (!canViewChannel(user, ch)) return sendErr(res, 403, 'Accès refusé à ce salon');
     const cRow = one('SELECT * FROM communities WHERE id=?', ch.community_id);
     if (seg.length === 1 && method === 'GET') return sendJson(res, 200, { channel: channelDto(ch, user), community: communityDto(cRow, user) });
+    if (seg[1] === 'permissions' && seg.length === 2 && method === 'GET') {
+      if (!staffOf(user, ch.community_id)) return sendErr(res, 403, 'Permission refusée');
+      const roles = [
+        { id: 'owner', label: 'Propriétaire', builtin: true, can_manage: 1, can_post: 1, rank: 4 },
+        { id: 'admin', label: 'Administrateur', builtin: true, can_manage: 1, can_post: 1, rank: 3 },
+        { id: 'moderator', label: 'Modérateur', builtin: true, can_manage: 1, can_post: 1, rank: 2 },
+        { id: 'member', label: 'Membre', builtin: true, can_manage: 0, can_post: 1, rank: 1 },
+        ...rolesOfCommunity(ch.community_id).map(r => ({ id: r.id, label: r.name, builtin: false, color: r.color, can_manage: r.can_manage, can_post: r.can_post, rank: 1.5 })),
+      ];
+      const perms = roles.map(r => {
+        const target = 'role:' + r.id;
+        const ex = one('SELECT * FROM channel_permissions WHERE channel_id=? AND target=?', ch.id, target);
+        const isStaff = r.can_manage || (r.builtin && r.id !== 'member');
+        const defaultView = ch.visibility === 'private' ? (isStaff ? 1 : 0) : 1;
+        const defaultPost = ch.visibility === 'private' ? (isStaff ? 1 : 0) : (r.can_post ? 1 : 0);
+        return { target, role_id: r.id, label: r.label, builtin: r.builtin, color: r.color || '', can_view: ex ? ex.can_view : defaultView, can_post: ex ? ex.can_post : defaultPost, overridden: !!ex };
+      });
+      return sendJson(res, 200, { permissions: perms, channel_visibility: ch.visibility });
+    }
+    if (seg[1] === 'permissions' && seg.length === 2 && method === 'PUT') {
+      if (!staffOf(user, ch.community_id)) return sendErr(res, 403, 'Permission refusée');
+      const b = await bodyFn(); const items = Array.isArray(b.permissions) ? b.permissions : [];
+      const allowed = new Set(['role:owner', 'role:admin', 'role:moderator', 'role:member', ...rolesOfCommunity(ch.community_id).map(r => 'role:' + r.id)]);
+      for (const it of items.slice(0, 100)) {
+        const target = String(it.target || '');
+        if (!allowed.has(target)) continue;
+        if (it.reset) { run('DELETE FROM channel_permissions WHERE channel_id=? AND target=?', ch.id, target); continue; }
+        run('INSERT OR REPLACE INTO channel_permissions (channel_id,target,can_view,can_post) VALUES (?,?,?,?)', ch.id, target, it.can_view ? 1 : 0, it.can_post ? 1 : 0);
+      }
+      return sendJson(res, 200, { ok: true });
+    }
     if (seg.length === 1 && method === 'PATCH') {
       if (!staffOf(user, ch.community_id)) return sendErr(res, 403, 'Permission refusée');
       const b = await bodyFn();
@@ -717,28 +858,40 @@ function createSocial(ctx) {
     return sendErr(res, 404, 'Route message inconnue');
   }
 
-  // -------- messagerie privée (DM + groupes) --------
-  function dmMembers(tid) { return all('SELECT dm.*, sp.display_name, sp.avatar, sp.status FROM dm_members dm LEFT JOIN social_profiles sp ON sp.user_id=dm.user_id WHERE dm.thread_id=?', tid).map(m => ({ user_id: m.user_id, display_name: m.display_name || 'Membre', avatar: m.avatar || '', status: m.status || '', last_read: m.last_read, archived: !!m.archived })); }
+  // -------- messagerie privée (DM + groupes + demandes) --------
+  function dmMembers(tid) { return all('SELECT dm.*, sp.display_name, sp.avatar, sp.status FROM dm_members dm LEFT JOIN social_profiles sp ON sp.user_id=dm.user_id WHERE dm.thread_id=?', tid).map(m => ({ user_id: m.user_id, display_name: m.display_name || 'Membre', avatar: m.avatar || '', status: m.status || '', last_read: m.last_read, archived: !!m.archived, request_state: m.request_state || 'accepted' })); }
   function dmDto(thread, viewer) {
     const mem = dmMembers(thread.id);
     const others = mem.filter(m => m.user_id !== viewer.id);
     const last = one('SELECT * FROM messages WHERE dm_id=? AND deleted=0 ORDER BY created_at DESC LIMIT 1', thread.id);
     const unread = one("SELECT COUNT(*) c FROM messages WHERE dm_id=? AND deleted=0 AND user_id!=? AND created_at > COALESCE((SELECT last_read FROM dm_members WHERE thread_id=? AND user_id=?),'')", thread.id, viewer.id, thread.id, viewer.id).c;
     const my = one('SELECT * FROM dm_members WHERE thread_id=? AND user_id=?', thread.id, viewer.id);
+    const myState = my?.request_state || 'accepted';
+    const otherState = thread.kind === 'direct' ? (others[0]?.request_state || 'accepted') : 'accepted';
     return {
       id: thread.id, kind: thread.kind, name: thread.kind === 'group' ? (thread.name || 'Groupe') : (others[0]?.display_name || 'Moi'),
       members: mem, member_count: mem.length, last_message: last ? { text: last.deleted ? 'Message supprimé' : last.text, created_at: last.created_at, user_id: last.user_id, attachment: last.attachment ? J(last.attachment) : null } : null,
-      unread, archived: !!my?.archived, created_at: thread.created_at, updated_at: last?.created_at || thread.created_at,
+      unread: myState === 'accepted' ? unread : 0, archived: !!my?.archived, created_at: thread.created_at, updated_at: last?.created_at || thread.created_at,
+      request_state: myState, is_request: myState === 'pending', peer_state: otherState,
+      awaiting_acceptance: thread.kind === 'direct' && otherState === 'pending',
+      can_send: myState === 'accepted',
     };
   }
   function dmAccess(tid, uid) { return one('SELECT * FROM dm_members WHERE thread_id=? AND user_id=?', tid, uid); }
+  function dmThreadList(user) {
+    const threads = all('SELECT t.* FROM dm_threads t JOIN dm_members m ON m.thread_id=t.id WHERE m.user_id=?', user.id);
+    const dtos = threads.map(t => dmDto(t, user));
+    return {
+      threads: dtos.filter(t => t.request_state === 'accepted').sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at))),
+      requests: dtos.filter(t => t.request_state === 'pending').sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at))),
+    };
+  }
   async function handleDm(req, res, user, rest, params, bodyFn) {
     const seg = rest.split('/').filter(Boolean);
     const method = req.method;
     if (!seg.length && method === 'GET') {
-      const threads = all('SELECT t.* FROM dm_threads t JOIN dm_members m ON m.thread_id=t.id WHERE m.user_id=?', user.id);
-      const list = threads.map(t => dmDto(t, user)).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
-      return sendJson(res, 200, { threads: list });
+      const lists = dmThreadList(user);
+      return sendJson(res, 200, { threads: lists.threads, requests: lists.requests });
     }
     if (!seg.length && method === 'POST') {
       const b = await bodyFn();
@@ -746,16 +899,38 @@ function createSocial(ctx) {
       if (b.user_id) {
         if (one('SELECT 1 x FROM blocks WHERE blocker_id=? AND blocked_id=?', b.user_id, user.id)) return sendErr(res, 403, 'Impossible : cet utilisateur vous a bloqué');
         const ex = all('SELECT t.id FROM dm_threads t JOIN dm_members a ON a.thread_id=t.id AND a.user_id=? JOIN dm_members c ON c.thread_id=t.id AND c.user_id=? WHERE t.kind=? AND (SELECT COUNT(*) FROM dm_members m WHERE m.thread_id=t.id)=2', user.id, b.user_id, 'direct')[0];
-        if (ex) return sendJson(res, 200, { thread: dmDto(one('SELECT * FROM dm_threads WHERE id=?', ex.id), user) });
+        if (ex) {
+          const mine = dmAccess(ex.id, user.id);
+          if (!mine) run('INSERT OR IGNORE INTO dm_members (thread_id,user_id,last_read,request_state) VALUES (?,?,?,?)', ex.id, user.id, now(), 'accepted');
+          else if ((mine.request_state || 'accepted') === 'declined') run("UPDATE dm_members SET request_state='accepted' WHERE thread_id=? AND user_id=?", ex.id, user.id);
+          const peer = one('SELECT * FROM dm_members WHERE thread_id=? AND user_id!=?', ex.id, user.id);
+          let reRequested = false;
+          if (peer && (peer.request_state || 'accepted') === 'declined') {
+            run("UPDATE dm_members SET request_state='pending' WHERE thread_id=? AND user_id=?", ex.id, peer.user_id);
+            pushNotif(peer.user_id, { type: 'message_request', icon: 'message', href: '/chat?dm=' + ex.id, text: `${user.display_name || 'Un membre'} vous a envoyé une demande de message`, actorId: user.id });
+            reRequested = true;
+          }
+          const tr = one('SELECT * FROM dm_threads WHERE id=?', ex.id);
+          const dto = dmDto(tr, user);
+          return sendJson(res, 200, { thread: dto, requested: reRequested || !!dto.awaiting_acceptance });
+        }
+        const targetRow = userRow(b.user_id); if (!targetRow) return sendErr(res, 404, 'Utilisateur introuvable');
+        const tprof = ensureProfile(rowUser(targetRow));
+        const tpriv = J(tprof.privacy, {});
+        if (tpriv.allow_dm === false) return sendErr(res, 403, "Cet utilisateur n'accepte pas les messages privés");
+        const known = !!one('SELECT 1 x FROM follows2 WHERE follower_id=? AND following_id=?', b.user_id, user.id);
+        const accepted = tpriv.dm_policy === 'open' || known;
         const id = rid(); run('INSERT INTO dm_threads (id,kind,name,created_by,created_at) VALUES (?,?,?,?,?)', id, 'direct', '', user.id, now());
-        run('INSERT OR IGNORE INTO dm_members (thread_id,user_id,last_read) VALUES (?,?,?)', id, user.id, now());
-        run('INSERT OR IGNORE INTO dm_members (thread_id,user_id,last_read) VALUES (?,?,?)', id, b.user_id, '');
-        return sendJson(res, 201, { thread: dmDto(one('SELECT * FROM dm_threads WHERE id=?', id), user) });
+        run('INSERT OR IGNORE INTO dm_members (thread_id,user_id,last_read,request_state) VALUES (?,?,?,?)', id, user.id, now(), 'accepted');
+        run('INSERT OR IGNORE INTO dm_members (thread_id,user_id,last_read,request_state) VALUES (?,?,?,?)', id, b.user_id, '', accepted ? 'accepted' : 'pending');
+        if (accepted) pushNotif(b.user_id, { type: 'message', icon: 'message', href: '/chat?dm=' + id, text: `${user.display_name || 'Un membre'} vous a écrit`, actorId: user.id });
+        else pushNotif(b.user_id, { type: 'message_request', icon: 'message', href: '/chat?dm=' + id, text: `${user.display_name || 'Un membre'} vous a envoyé une demande de message`, actorId: user.id });
+        return sendJson(res, 201, { thread: dmDto(one('SELECT * FROM dm_threads WHERE id=?', id), user), requested: !accepted });
       }
       if (!ids.length) return sendErr(res, 400, 'Ajoutez au moins un membre');
       const id = rid(); const name = clean(b.name, 60) || 'Groupe';
       run('INSERT INTO dm_threads (id,kind,name,created_by,created_at) VALUES (?,?,?,?,?)', id, 'group', name, user.id, now());
-      for (const uid of [user.id, ...ids]) { if (userRow(uid)) run('INSERT OR IGNORE INTO dm_members (thread_id,user_id,last_read) VALUES (?,?,?)', id, uid, uid === user.id ? now() : ''); }
+      for (const uid of [user.id, ...ids]) { if (userRow(uid)) run('INSERT OR IGNORE INTO dm_members (thread_id,user_id,last_read,request_state) VALUES (?,?,?,?)', id, uid, uid === user.id ? now() : '', 'accepted'); }
       for (const uid of ids) pushNotif(uid, { type: 'message', icon: 'message', href: '/chat?dm=' + id, text: `${user.display_name || 'Un membre'} vous a ajouté au groupe « ${name} »`, actorId: user.id });
       return sendJson(res, 201, { thread: dmDto(one('SELECT * FROM dm_threads WHERE id=?', id), user) });
     }
@@ -763,8 +938,31 @@ function createSocial(ctx) {
     if (!thread) return sendErr(res, 404, 'Conversation introuvable');
     const mem = dmAccess(tid, user.id);
     if (!mem) return sendErr(res, 403, 'Accès refusé à cette conversation');
+    const memState = mem.request_state || 'accepted';
     if (seg.length === 1 && method === 'GET') return sendJson(res, 200, { thread: dmDto(thread, user), members: dmMembers(tid) });
+    // Réponse à une demande de message : accepter / refuser / bloquer
+    if (seg[1] === 'request' && seg.length === 2 && method === 'POST') {
+      const b = await bodyFn(); const action = ['accept', 'decline', 'block'].includes(b.action) ? b.action : 'decline';
+      if (action === 'accept') {
+        run("UPDATE dm_members SET request_state='accepted', last_read=? WHERE thread_id=? AND user_id=?", now(), tid, user.id);
+        for (const uid of dmMembers(tid).map(m => m.user_id)) if (uid !== user.id) pushNotif(uid, { type: 'message', icon: 'check', href: '/chat?dm=' + tid, text: `${user.display_name || 'Un membre'} a accepté votre demande de message`, actorId: user.id });
+        return sendJson(res, 200, { thread: dmDto(thread, user), accepted: true });
+      }
+      if (memState !== 'pending') return sendErr(res, 400, 'Aucune demande de message en attente');
+      if (action === 'decline') {
+        run("UPDATE dm_members SET request_state='declined' WHERE thread_id=? AND user_id=?", tid, user.id);
+        return sendJson(res, 200, { ok: true, declined: true });
+      }
+      const other = dmMembers(tid).find(m => m.user_id !== user.id);
+      if (other) {
+        run('INSERT OR IGNORE INTO blocks (blocker_id,blocked_id,created_at) VALUES (?,?,?)', user.id, other.user_id, now());
+        run('DELETE FROM follows2 WHERE (follower_id=? AND following_id=?) OR (follower_id=? AND following_id=?)', user.id, other.user_id, other.user_id, user.id);
+      }
+      run('DELETE FROM dm_members WHERE thread_id=? AND user_id=?', tid, user.id);
+      return sendJson(res, 200, { ok: true, blocked: true });
+    }
     if (seg.length === 1 && method === 'PATCH') {
+      if (memState !== 'accepted') return sendErr(res, 403, "Acceptez d'abord la demande de message");
       const b = await bodyFn();
       if (b.name !== undefined && thread.kind === 'group') run('UPDATE dm_threads SET name=? WHERE id=?', clean(b.name, 60), tid);
       if (b.archived !== undefined) run('UPDATE dm_members SET archived=? WHERE thread_id=? AND user_id=?', b.archived ? 1 : 0, tid, user.id);
@@ -778,10 +976,11 @@ function createSocial(ctx) {
       return sendJson(res, 200, { ok: true });
     }
     if (seg[1] === 'members' && seg.length === 2 && method === 'POST') {
+      if (memState !== 'accepted') return sendErr(res, 403, "Acceptez d'abord la demande de message");
       const b = await bodyFn(); const uid = clean(b.user_id, 60);
       if (thread.kind !== 'group') return sendErr(res, 400, 'Ajout impossible dans une conversation directe');
       if (!userRow(uid)) return sendErr(res, 404, 'Utilisateur introuvable');
-      run('INSERT OR IGNORE INTO dm_members (thread_id,user_id,last_read) VALUES (?,?,?)', tid, uid, '');
+      run('INSERT OR IGNORE INTO dm_members (thread_id,user_id,last_read,request_state) VALUES (?,?,?,?)', tid, uid, '', 'accepted');
       pushNotif(uid, { type: 'message', icon: 'message', href: '/chat?dm=' + tid, text: `${user.display_name || 'Un membre'} vous a ajouté au groupe « ${thread.name || 'Groupe'} »`, actorId: user.id });
       return sendJson(res, 200, { members: dmMembers(tid) });
     }
@@ -791,6 +990,7 @@ function createSocial(ctx) {
       return sendJson(res, 200, { ok: true });
     }
     if (seg[1] === 'messages' && method === 'GET') {
+      if (memState === 'declined') return sendErr(res, 403, 'Demande de message refusée');
       const limit = Math.max(1, Math.min(100, Number(params.limit) || 60));
       const qs = clean(params.q || '', 100);
       let rows;
@@ -801,6 +1001,12 @@ function createSocial(ctx) {
       return sendJson(res, 200, { messages: rows.map(m => messageDto(m, user)), pinned: pinnedDm.map(m => messageDto(m, user)), thread: dmDto(thread, user), members: dmMembers(tid) });
     }
     if (seg[1] === 'messages' && method === 'POST') {
+      if (memState !== 'accepted') return sendErr(res, 403, "Acceptez la demande de message pour répondre");
+      if (thread.kind === 'direct') {
+        const other = one('SELECT user_id FROM dm_members WHERE thread_id=? AND user_id!=?', tid, user.id);
+        if (!other) return sendErr(res, 403, 'Conversation indisponible');
+        if (one('SELECT 1 x FROM blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)', user.id, other.user_id, other.user_id, user.id)) return sendErr(res, 403, 'Impossible : utilisateur bloqué');
+      }
       const b = await bodyFn(); const text = clean(b.text, 2000);
       let attachment = null;
       if (b.attachment && typeof b.attachment === 'object' && /^(\/files\/|\/api\/media\/|https?:\/\/|\/uploads\/)/.test(String(b.attachment.url || ''))) {
@@ -813,18 +1019,24 @@ function createSocial(ctx) {
       const id = rid();
       run('INSERT INTO messages (id,dm_id,user_id,text,reply_to,attachment,created_at) VALUES (?,?,?,?,?,?,?)', id, tid, user.id, text, b.reply_to || null, attachment ? JSON.stringify(attachment) : null, now());
       const row = one('SELECT * FROM messages WHERE id=?', id);
-      const ids = dmMembers(tid).map(m => m.user_id);
-      hub.sendToUsers(ids, { type: 'message', dm_id: tid, message: messageDto(row, null) });
+      const mems = dmMembers(tid);
+      hub.sendToUsers(mems.map(m => m.user_id), { type: 'message', dm_id: tid, message: messageDto(row, null) });
       awardXp(user.id, 2, 'message', 20);
-      for (const uid of ids) if (uid !== user.id) {
-        const isViewing = Array.from(hub.clients.values()).some(c => c.userId === uid && c.dmSubs.has(tid));
-        if (!isViewing) pushNotif(uid, { type: 'message', icon: 'message', href: '/chat?dm=' + tid, text: `${user.display_name || 'Un membre'} : ${(text || 'fichier').slice(0, 80)}`, actorId: user.id });
+      for (const m of mems) if (m.user_id !== user.id) {
+        let st = m.request_state || 'accepted';
+        if (thread.kind === 'direct' && st === 'declined') { run("UPDATE dm_members SET request_state='pending' WHERE thread_id=? AND user_id=?", tid, m.user_id); st = 'pending'; }
+        if (st === 'pending') {
+          pushNotif(m.user_id, { type: 'message_request', icon: 'message', href: '/chat?dm=' + tid, text: `${user.display_name || 'Un membre'} vous a envoyé une demande de message`, actorId: user.id });
+        } else {
+          const isViewing = Array.from(hub.clients.values()).some(c => c.userId === m.user_id && c.dmSubs.has(tid));
+          if (!isViewing) pushNotif(m.user_id, { type: 'message', icon: 'message', href: '/chat?dm=' + tid, text: `${user.display_name || 'Un membre'} : ${(text || 'fichier').slice(0, 80)}`, actorId: user.id });
+        }
       }
       notifyMentions(text, user, '/chat?dm=' + tid, {});
       return sendJson(res, 201, { message: messageDto(row, user) });
     }
     if (seg[1] === 'read' && method === 'POST') {
-      run('UPDATE dm_members SET last_read=? WHERE thread_id=? AND user_id=?', now(), tid, user.id);
+      if (memState === 'accepted') run('UPDATE dm_members SET last_read=? WHERE thread_id=? AND user_id=?', now(), tid, user.id);
       return sendJson(res, 200, { ok: true });
     }
     return sendErr(res, 404, 'Route messagerie inconnue');
@@ -863,8 +1075,9 @@ function createSocial(ctx) {
       pinned: !!row.pinned, repost_of: row.repost_of || null, repost, view_count: row.view_count || 0,
       likes, liked: !!(viewer && one('SELECT 1 x FROM post_likes WHERE post_id=? AND user_id=?', row.id, viewer.id)),
       saved: !!(viewer && one('SELECT 1 x FROM post_saves WHERE post_id=? AND user_id=?', row.id, viewer.id)),
-      comments, reposts, hashtags: tags, poll, created_at: row.created_at, updated_at: row.updated_at,
+      comments, reposts, hashtags: tags, poll, kind: row.kind || 'post', accepted_comment_id: row.accepted_comment_id || null, created_at: row.created_at, updated_at: row.updated_at,
       mine: !!(viewer && viewer.id === row.user_id),
+      collection_ids: viewer ? all('SELECT pc.id FROM post_collections pc JOIN post_collection_items i ON i.collection_id=pc.id WHERE pc.user_id=? AND i.post_id=?', viewer.id, row.id).map(r => r.id) : [],
     };
   }
   function blockedIds(userId) {
@@ -880,13 +1093,13 @@ function createSocial(ctx) {
     }
     return true;
   }
-  function commentTree(postId, viewer) {
+  function commentTree(postId, viewer, acceptedId = null) {
     const rows = all('SELECT * FROM post_comments WHERE post_id=? ORDER BY created_at ASC', postId);
     const map = new Map();
     const out = [];
     rows.forEach(r => {
       const aRow = userRow(r.user_id);
-      map.set(r.id, { id: r.id, post_id: r.post_id, user_id: r.user_id, author: aRow ? profileDto(rowUser(aRow)) : { id: r.user_id, display_name: 'Compte supprimé' }, parent_id: r.parent_id || null, text: r.text, created_at: r.created_at, mine: !!(viewer && viewer.id === r.user_id), replies: [] });
+      map.set(r.id, { id: r.id, post_id: r.post_id, user_id: r.user_id, author: aRow ? profileDto(rowUser(aRow)) : { id: r.user_id, display_name: 'Compte supprimé' }, parent_id: r.parent_id || null, text: r.text, created_at: r.created_at, mine: !!(viewer && viewer.id === r.user_id), accepted: !!acceptedId && r.id === acceptedId, replies: [] });
     });
     map.forEach(c => { if (c.parent_id && map.has(c.parent_id)) map.get(c.parent_id).replies.push(c); else out.push(c); });
     return out;
@@ -904,6 +1117,7 @@ function createSocial(ctx) {
       if (mineScope && params.status && params.status !== 'all') rows = rows.filter(r => r.status === params.status);
       if (params.hashtag) { const h = '#' + String(params.hashtag).replace(/^#/, '').toLowerCase(); rows = rows.filter(r => String(r.text || '').toLowerCase().includes(h)); }
       if (params.q) { const qs = String(params.q).toLowerCase(); rows = rows.filter(r => String(r.text || '').toLowerCase().includes(qs)); }
+      if (tab === 'questions' || params.kind === 'question') rows = rows.filter(r => (r.kind || 'post') === 'question');
       if (tab === 'following') { const set = new Set(all('SELECT following_id id FROM follows2 WHERE follower_id=?', user.id).map(r => r.id)); set.add(user.id); rows = rows.filter(r => set.has(r.user_id)); }
       if (tab === 'saved') { const set = new Set(all('SELECT post_id id FROM post_saves WHERE user_id=?', user.id).map(r => r.id)); rows = rows.filter(r => set.has(r.id)); }
       // score pour tendances
@@ -926,6 +1140,8 @@ function createSocial(ctx) {
       const status = ['draft', 'scheduled', 'published'].includes(b.status) ? b.status : 'published';
       const scheduledAt = status === 'scheduled' ? (b.scheduled_at || null) : null;
       if (status === 'scheduled' && !scheduledAt) return sendErr(res, 400, 'Date de programmation requise');
+      const kind = b.kind === 'question' && !b.repost_of ? 'question' : 'post';
+      if (kind === 'question' && !text) return sendErr(res, 400, 'Écrivez votre question');
       if (b.repost_of) {
         const orig = one('SELECT * FROM posts WHERE id=?', b.repost_of);
         if (!orig || !canViewPost(orig, user)) return sendErr(res, 404, 'Publication introuvable');
@@ -933,8 +1149,8 @@ function createSocial(ctx) {
       const recent = one("SELECT COUNT(*) c FROM posts WHERE user_id=? AND created_at > ?", user.id, new Date(Date.now() - 30000).toISOString()).c;
       if (recent >= 5) return sendErr(res, 429, 'Trop de publications, réessayez dans quelques secondes');
       const id = rid();
-      run('INSERT INTO posts (id,user_id,text,media_url,media_type,status,scheduled_at,repost_of,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
-        id, user.id, text, mediaUrl, mediaType, status, scheduledAt, b.repost_of || null, now(), now());
+      run('INSERT INTO posts (id,user_id,text,media_url,media_type,status,scheduled_at,repost_of,kind,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+        id, user.id, text, mediaUrl, mediaType, status, scheduledAt, b.repost_of || null, kind, now(), now());
       if (b.poll && b.poll.question && Array.isArray(b.poll.options)) {
         const opts = b.poll.options.map(o => clean(o, 80)).filter(Boolean).slice(0, 6);
         if (opts.length >= 2) run('INSERT INTO polls (id,post_id,question,options,created_at) VALUES (?,?,?,?,?)', rid(), id, clean(b.poll.question, 140), JSON.stringify(opts), now());
@@ -973,6 +1189,7 @@ function createSocial(ctx) {
       run('DELETE FROM post_likes WHERE post_id=?', id); run('DELETE FROM post_saves WHERE post_id=?', id);
       run('DELETE FROM post_comments WHERE post_id=?', id);
       run('DELETE FROM poll_votes WHERE poll_id IN (SELECT id FROM polls WHERE post_id=?)', id); run('DELETE FROM polls WHERE post_id=?', id);
+      run('DELETE FROM post_collection_items WHERE post_id=?', id);
       run('DELETE FROM posts WHERE id=?', id);
       return sendJson(res, 200, { ok: true });
     }
@@ -993,9 +1210,26 @@ function createSocial(ctx) {
       return sendJson(res, 200, { saved: !ex });
     }
     if (seg[1] === 'view' && method === 'POST') { run('UPDATE posts SET view_count=view_count+1 WHERE id=?', id); return sendJson(res, 200, { ok: true }); }
+    if (seg[1] === 'accept' && seg.length === 2 && method === 'POST') {
+      if ((post.kind || 'post') !== 'question') return sendErr(res, 400, "Cette publication n'est pas une question");
+      if (post.user_id !== user.id && !isGlobalAdmin(user)) return sendErr(res, 403, "Seul l'auteur peut accepter une réponse");
+      const b = await bodyFn(); const cid = clean(b.comment_id, 80);
+      const c = one('SELECT * FROM post_comments WHERE id=? AND post_id=?', cid, post.id);
+      if (!c) return sendErr(res, 404, 'Réponse introuvable');
+      if (post.accepted_comment_id === cid) {
+        run('UPDATE posts SET accepted_comment_id=NULL, updated_at=? WHERE id=?', now(), post.id);
+        return sendJson(res, 200, { post: postDto(one('SELECT * FROM posts WHERE id=?', post.id), user), accepted: false });
+      }
+      run('UPDATE posts SET accepted_comment_id=?, updated_at=? WHERE id=?', cid, now(), post.id);
+      if (c.user_id !== user.id) {
+        awardXp(c.user_id, 15, 'accepted_answer', 40);
+        pushNotif(c.user_id, { type: 'accepted', icon: 'check', href: '/feed?post=' + post.id, text: `${user.display_name || 'Un membre'} a accepté votre réponse`, actorId: user.id });
+      }
+      return sendJson(res, 200, { post: postDto(one('SELECT * FROM posts WHERE id=?', post.id), user), accepted: true });
+    }
     if (seg[1] === 'comments' && method === 'GET') {
       if (!canViewPost(post, user)) return sendErr(res, 403, 'Publication privée');
-      return sendJson(res, 200, { comments: commentTree(id, user), count: one('SELECT COUNT(*) c FROM post_comments WHERE post_id=?', id).c });
+      return sendJson(res, 200, { comments: commentTree(id, user, post.accepted_comment_id), count: one('SELECT COUNT(*) c FROM post_comments WHERE post_id=?', id).c });
     }
     if (seg[1] === 'comments' && method === 'POST') {
       if (!canViewPost(post, user)) return sendErr(res, 403, 'Publication privée');
@@ -1009,7 +1243,7 @@ function createSocial(ctx) {
       pushNotif(post.user_id, { type: 'comment', icon: 'message', href: '/feed?post=' + id, text: `${user.display_name || 'Un membre'} a commenté votre publication`, actorId: user.id });
       if (parent && parent.user_id !== user.id) pushNotif(parent.user_id, { type: 'reply', icon: 'message', href: '/feed?post=' + id, text: `${user.display_name || 'Un membre'} a répondu à votre commentaire`, actorId: user.id });
       notifyMentions(text, user, '/feed?post=' + id);
-      return sendJson(res, 201, { comments: commentTree(id, user), count: one('SELECT COUNT(*) c FROM post_comments WHERE post_id=?', id).c });
+      return sendJson(res, 201, { comments: commentTree(id, user, post.accepted_comment_id), count: one('SELECT COUNT(*) c FROM post_comments WHERE post_id=?', id).c });
     }
     if (seg[1] === 'poll' && seg[2] === 'vote' && method === 'POST') {
       const poll = one('SELECT * FROM polls WHERE post_id=?', id); if (!poll) return sendErr(res, 404, 'Sondage introuvable');
@@ -1135,6 +1369,37 @@ function createSocial(ctx) {
 
   async function handleMeExtra(req, res, user, rest, params, bodyFn) {
     const seg = rest.split('/').filter(Boolean); const method = req.method;
+    if (seg[0] === 'history') {
+      if (seg.length === 1 && method === 'GET') {
+        const limit = Math.max(1, Math.min(200, Number(params.limit) || 80));
+        return sendJson(res, 200, { history: all('SELECT * FROM nav_history WHERE user_id=? ORDER BY created_at DESC LIMIT ?', user.id, limit) });
+      }
+      if (seg.length === 1 && method === 'POST') {
+        const b = await bodyFn();
+        let path = clean(b.path, 300);
+        if (!path.startsWith('/')) path = '/' + path;
+        const title = clean(b.title, 120) || path;
+        const kind = clean(b.kind || 'page', 30);
+        const lastRow = one('SELECT * FROM nav_history WHERE user_id=? ORDER BY created_at DESC LIMIT 1', user.id);
+        if (lastRow && lastRow.path === path && (Date.now() - new Date(lastRow.created_at).getTime()) < 10 * 60000) {
+          run('UPDATE nav_history SET title=?, kind=?, created_at=? WHERE id=?', title, kind, now(), lastRow.id);
+          return sendJson(res, 200, { entry: one('SELECT * FROM nav_history WHERE id=?', lastRow.id) });
+        }
+        const id = rid();
+        run('INSERT INTO nav_history (id,user_id,path,title,kind,created_at) VALUES (?,?,?,?,?,?)', id, user.id, path, title, kind, now());
+        run('DELETE FROM nav_history WHERE user_id=? AND id NOT IN (SELECT id FROM nav_history WHERE user_id=? ORDER BY created_at DESC LIMIT 200)', user.id, user.id);
+        return sendJson(res, 201, { entry: one('SELECT * FROM nav_history WHERE id=?', id) });
+      }
+      if (seg.length === 1 && method === 'DELETE') {
+        const c = run('DELETE FROM nav_history WHERE user_id=?', user.id);
+        return sendJson(res, 200, { ok: true, cleared: Number(c.changes || 0) });
+      }
+      if (seg[1] && method === 'DELETE') {
+        run('DELETE FROM nav_history WHERE user_id=? AND id=?', user.id, seg[1]);
+        return sendJson(res, 200, { ok: true });
+      }
+      return sendErr(res, 404, 'Route historique inconnue');
+    }
     if (seg[0] === 'sessions' && method === 'GET') {
       const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
       const list = all('SELECT * FROM sessions WHERE user_id=? ORDER BY last_seen DESC', user.id).map(s => ({ id: s.id, user_agent: s.user_agent, ip: s.ip, created_at: s.created_at, last_seen: s.last_seen, current: s.token === token }));
@@ -1179,6 +1444,9 @@ function createSocial(ctx) {
         messages: all('SELECT * FROM messages WHERE user_id=?', user.id), communities: all('SELECT c.* FROM communities c JOIN community_members cm ON cm.community_id=c.id WHERE cm.user_id=?', user.id),
         followers: all('SELECT follower_id FROM follows2 WHERE following_id=?', user.id), following: all('SELECT following_id FROM follows2 WHERE follower_id=?', user.id),
         notifications: all('SELECT * FROM entities WHERE name=?', 'Notification').map(r => J(r.data)).filter(n => n.user_id === user.id),
+        history: all('SELECT path,title,kind,created_at FROM nav_history WHERE user_id=? ORDER BY created_at DESC LIMIT 200', user.id),
+        collections: all('SELECT * FROM post_collections WHERE user_id=?', user.id),
+        events_rsvp: all('SELECT * FROM event_rsvps WHERE user_id=?', user.id),
       };
       return sendJson(res, 200, data, { 'content-disposition': 'attachment; filename="linkdrop-export.json"' });
     }
@@ -1194,6 +1462,11 @@ function createSocial(ctx) {
       run('DELETE FROM follows2 WHERE follower_id=? OR following_id=?', user.id, user.id);
       run('DELETE FROM blocks WHERE blocker_id=? OR blocked_id=?', user.id, user.id);
       run('DELETE FROM mutes WHERE user_id=? OR muted_id=?', user.id, user.id);
+      run('DELETE FROM nav_history WHERE user_id=?', user.id);
+      run('DELETE FROM event_rsvps WHERE user_id=?', user.id);
+      run('DELETE FROM post_collection_items WHERE collection_id IN (SELECT id FROM post_collections WHERE user_id=?)', user.id);
+      run('DELETE FROM post_collections WHERE user_id=?', user.id);
+      run('DELETE FROM channel_permissions WHERE target=?', 'user:' + user.id);
       q.delUser.run(user.id);
       return sendJson(res, 200, { ok: true });
     }
@@ -1210,6 +1483,97 @@ function createSocial(ctx) {
     }
     if (seg[0] === 'blocked-reports' && method === 'GET') return sendJson(res, 200, { ok: true });
     return sendErr(res, 404, 'Route compte inconnue');
+  }
+
+  // -------- événements / calendrier --------
+  function canViewEvent(ev, user) {
+    if (!ev.community_id) return true;
+    const c = one('SELECT * FROM communities WHERE id=?', ev.community_id);
+    if (!c || c.visibility !== 'private') return true;
+    return !!(user && (cmember(c.id, user.id) || isGlobalAdmin(user)));
+  }
+  function eventDto(row, viewer) {
+    const counts = all('SELECT status, COUNT(*) c FROM event_rsvps WHERE event_id=? GROUP BY status', row.id);
+    const cnt = st => counts.find(x => x.status === st)?.c || 0;
+    const mine = viewer ? one('SELECT status FROM event_rsvps WHERE event_id=? AND user_id=?', row.id, viewer.id) : null;
+    const c = row.community_name !== undefined ? { name: row.community_name } : (row.community_id ? one('SELECT name FROM communities WHERE id=?', row.community_id) : null);
+    return {
+      id: row.id, community_id: row.community_id, community_name: c?.name || '', title: row.title, description: row.description || '',
+      starts_at: row.starts_at, ends_at: row.ends_at || null, location: row.location || '', created_by: row.created_by, created_at: row.created_at,
+      rsvp_count: cnt('going') + cnt('interested'), going_count: cnt('going'), interested_count: cnt('interested'),
+      my_rsvp: mine?.status || null,
+      mine: !!(viewer && viewer.id === row.created_by),
+      can_manage: !!(viewer && (viewer.id === row.created_by || isGlobalAdmin(viewer) || staffOf(viewer, row.community_id))),
+    };
+  }
+  function eventAttendees(evId) {
+    const rows = all("SELECT er.user_id, er.status, sp.display_name, sp.avatar FROM event_rsvps er LEFT JOIN social_profiles sp ON sp.user_id=er.user_id WHERE er.event_id=? AND er.status IN ('going','interested') ORDER BY er.created_at ASC", evId);
+    return rows.map(r => ({ user_id: r.user_id, status: r.status, display_name: r.display_name || 'Membre', avatar: r.avatar || '' }));
+  }
+
+  // -------- collections de publications (Creator Studio) --------
+  function collectionDto(row, viewer, withItems = false) {
+    const items = all('SELECT i.post_id, i.added_at FROM post_collection_items i JOIN posts p ON p.id=i.post_id WHERE i.collection_id=? ORDER BY i.added_at DESC', row.id);
+    const visible = items.map(i => one('SELECT * FROM posts WHERE id=?', i.post_id)).filter(p => p && canViewPost(p, viewer));
+    const dto = { id: row.id, user_id: row.user_id, name: row.name, description: row.description || '', visibility: row.visibility === 'public' ? 'public' : 'private', item_count: visible.length, created_at: row.created_at, mine: !!(viewer && viewer.id === row.user_id) };
+    if (withItems) dto.items = visible.map(p => postDto(p, viewer));
+    else dto.preview = visible.slice(0, 3).map(p => ({ id: p.id, text: (p.text || '').slice(0, 90), media_type: p.media_type || null, created_at: p.created_at }));
+    return dto;
+  }
+  async function handleCollections(req, res, user, rest, params, bodyFn) {
+    const seg = rest.split('/').filter(Boolean); const method = req.method;
+    if (!seg.length && method === 'GET') {
+      const rows = all('SELECT * FROM post_collections WHERE user_id=? ORDER BY created_at DESC', user.id);
+      return sendJson(res, 200, { collections: rows.map(r => collectionDto(r, user)) });
+    }
+    if (!seg.length && method === 'POST') {
+      const b = await bodyFn(); const name = clean(b.name, 60);
+      if (name.length < 2) return sendErr(res, 400, 'Nom de collection trop court');
+      if (all('SELECT id FROM post_collections WHERE user_id=?', user.id).length >= 50) return sendErr(res, 400, '50 collections maximum');
+      if (one('SELECT 1 x FROM post_collections WHERE user_id=? AND lower(name)=lower(?)', user.id, name)) return sendErr(res, 409, 'Cette collection existe déjà');
+      const id = rid(); const vis = b.visibility === 'public' ? 'public' : 'private';
+      run('INSERT INTO post_collections (id,user_id,name,description,visibility,created_at) VALUES (?,?,?,?,?,?)', id, user.id, name, clean(b.description, 300), vis, now());
+      return sendJson(res, 201, { collection: collectionDto(one('SELECT * FROM post_collections WHERE id=?', id), user) });
+    }
+    if (seg[0] === 'user' && seg[1] && method === 'GET') {
+      const rows = all("SELECT * FROM post_collections WHERE user_id=? AND visibility='public' ORDER BY created_at DESC", seg[1]);
+      return sendJson(res, 200, { collections: rows.map(r => collectionDto(r, user)) });
+    }
+    const col = one('SELECT * FROM post_collections WHERE id=?', seg[0]);
+    if (!col) return sendErr(res, 404, 'Collection introuvable');
+    const owner = col.user_id === user.id;
+    if (seg.length === 1 && method === 'GET') {
+      if (!owner && col.visibility !== 'public') return sendErr(res, 403, 'Collection privée');
+      return sendJson(res, 200, { collection: collectionDto(col, user, true) });
+    }
+    if (seg.length === 1 && method === 'PATCH') {
+      if (!owner) return sendErr(res, 403, 'Permission refusée');
+      const b = await bodyFn(); const name = b.name !== undefined ? clean(b.name, 60) : col.name;
+      if (name.length < 2) return sendErr(res, 400, 'Nom de collection trop court');
+      if (name.toLowerCase() !== col.name.toLowerCase() && one('SELECT 1 x FROM post_collections WHERE user_id=? AND lower(name)=lower(?) AND id!=?', user.id, name, col.id)) return sendErr(res, 409, 'Cette collection existe déjà');
+      run('UPDATE post_collections SET name=?, description=?, visibility=? WHERE id=?', name, b.description !== undefined ? clean(b.description, 300) : col.description, b.visibility === 'public' ? 'public' : (b.visibility === 'private' ? 'private' : col.visibility), col.id);
+      return sendJson(res, 200, { collection: collectionDto(one('SELECT * FROM post_collections WHERE id=?', col.id), user, true) });
+    }
+    if (seg.length === 1 && method === 'DELETE') {
+      if (!owner) return sendErr(res, 403, 'Permission refusée');
+      run('DELETE FROM post_collection_items WHERE collection_id=?', col.id); run('DELETE FROM post_collections WHERE id=?', col.id);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (seg[1] === 'items' && seg.length === 2 && method === 'POST') {
+      if (!owner) return sendErr(res, 403, 'Permission refusée');
+      const b = await bodyFn(); const pid = clean(b.post_id, 80);
+      const p = one('SELECT * FROM posts WHERE id=?', pid);
+      if (!p || !canViewPost(p, user)) return sendErr(res, 404, 'Publication introuvable');
+      run('INSERT OR IGNORE INTO post_collection_items (collection_id,post_id,added_at) VALUES (?,?,?)', col.id, pid, now());
+      return sendJson(res, 200, { ok: true, collection: collectionDto(col, user) });
+    }
+    if (seg[1] === 'items' && seg.length === 2 && method === 'DELETE') {
+      if (!owner) return sendErr(res, 403, 'Permission refusée');
+      const b = await bodyFn(); const pid = clean(b.post_id || params.post_id || '', 80);
+      run('DELETE FROM post_collection_items WHERE collection_id=? AND post_id=?', col.id, pid);
+      return sendJson(res, 200, { ok: true, collection: collectionDto(col, user) });
+    }
+    return sendErr(res, 404, 'Route collection inconnue');
   }
 
   // -------- notifications / classement / recherche / tendances --------
@@ -1487,16 +1851,16 @@ function createSocial(ctx) {
       if (!activeBan(DEFAULT_COMM, user.id)) ensureMember(DEFAULT_COMM, user.id);
       const commRows = all('SELECT * FROM communities ORDER BY created_at DESC').filter(c => c.visibility === 'public' || cmember(c.id, user.id) || isGlobalAdmin(user));
       const communities = commRows.map(c => { const dto = communityDto(c, user); dto.channels = all('SELECT * FROM channels WHERE community_id=? ORDER BY position, created_at', c.id).filter(ch => canViewChannel(user, ch)).map(ch => channelDto(ch, user)); return dto; });
-      const threads = all('SELECT t.* FROM dm_threads t JOIN dm_members m ON m.thread_id=t.id WHERE m.user_id=?', user.id).map(t => dmDto(t, user)).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+      const dmLists = dmThreadList(user);
       const notifs = notificationList(user.id);
       return sendJson(res, 200, {
         me: profileDto(rowUser(userRow(user.id)), { self: true, viewer: user }),
-        communities, threads, online: hub.onlineIds(),
+        communities, threads: dmLists.threads, dm_requests: dmLists.requests, online: hub.onlineIds(),
         motd: setting('motd', ''),
         unread_notifications: notifs.filter(n => !n.read).length,
         notifications: notifs.slice(0, 20),
         announcements: all('SELECT * FROM announcements WHERE active=1 ORDER BY created_at DESC LIMIT 5'),
-        events: all('SELECT * FROM events ORDER BY starts_at ASC LIMIT 20'),
+        events: all('SELECT * FROM events ORDER BY starts_at ASC LIMIT 80').filter(e => canViewEvent(e, user)).map(e => eventDto(e, user)),
         trending: trendingData(),
         leaderboard: leaderboard('all').slice(0, 10),
       });
@@ -1512,6 +1876,7 @@ function createSocial(ctx) {
     if (seg[0] === 'messages') return await handleMessages(req, res, user, tail, bodyFn);
     if (seg[0] === 'dm') return await handleDm(req, res, user, tail, params, bodyFn);
     if (seg[0] === 'posts') return await handlePosts(req, res, user, tail, params, bodyFn);
+    if (seg[0] === 'collections') return await handleCollections(req, res, user, tail, params, bodyFn);
     if (seg[0] === 'comments') return await handleComments(req, res, user, tail, bodyFn);
     if (seg[0] === 'notifications') return await handleNotifications(req, res, user, tail, bodyFn);
     if (seg[0] === 'leaderboard' && method === 'GET') return sendJson(res, 200, { period: params.period === 'week' ? 'week' : 'all', leaderboard: leaderboard(params.period === 'week' ? 'week' : 'all') });
@@ -1527,26 +1892,66 @@ function createSocial(ctx) {
     }
     if (seg[0] === 'announcements' && method === 'GET') return sendJson(res, 200, { announcements: all('SELECT * FROM announcements WHERE active=1 ORDER BY created_at DESC LIMIT 20') });
     if (seg[0] === 'events') {
-      if (method === 'GET') {
+      if (method === 'GET' && !seg[1]) {
         const cid = params.community_id;
         let rows = all('SELECT e.*, c.name community_name FROM events e LEFT JOIN communities c ON c.id=e.community_id ORDER BY e.starts_at ASC');
-        rows = rows.filter(e => { const c = one('SELECT * FROM communities WHERE id=?', e.community_id); return !c || c.visibility === 'public' || cmember(c.id, user.id); });
+        rows = rows.filter(e => canViewEvent(e, user));
         if (cid) rows = rows.filter(e => e.community_id === cid);
-        return sendJson(res, 200, { events: rows });
+        if (params.from) rows = rows.filter(e => String(e.ends_at || e.starts_at) >= params.from);
+        if (params.to) rows = rows.filter(e => String(e.starts_at) <= params.to);
+        if (params.mine === '1') rows = rows.filter(e => { const rs = one('SELECT status FROM event_rsvps WHERE event_id=? AND user_id=?', e.id, user.id); return e.created_by === user.id || (rs && rs.status !== 'none'); });
+        return sendJson(res, 200, { events: rows.map(e => eventDto(e, user)) });
+      }
+      const evId = seg[1];
+      if (evId && seg[2] === 'rsvp' && method === 'POST') {
+        const ev = one('SELECT * FROM events WHERE id=?', evId); if (!ev || !canViewEvent(ev, user)) return sendErr(res, 404, 'Événement introuvable');
+        const b = await bodyFn(); const status = ['going', 'interested', 'none'].includes(b.status) ? b.status : 'none';
+        if (status === 'none') run('DELETE FROM event_rsvps WHERE event_id=? AND user_id=?', evId, user.id);
+        else {
+          const ex = one('SELECT status FROM event_rsvps WHERE event_id=? AND user_id=?', evId, user.id);
+          run('INSERT OR REPLACE INTO event_rsvps (event_id,user_id,status,created_at) VALUES (?,?,?,?)', evId, user.id, status, now());
+          if ((!ex || ex.status !== status) && ev.created_by !== user.id) pushNotif(ev.created_by, { type: 'event', icon: 'clock', href: '/calendar?event=' + evId, text: `${user.display_name || 'Un membre'} participe à « ${ev.title} »`, actorId: user.id });
+        }
+        return sendJson(res, 200, { event: eventDto(one('SELECT * FROM events WHERE id=?', evId), user) });
+      }
+      if (evId && !seg[2] && method === 'GET') {
+        const ev = one('SELECT * FROM events WHERE id=?', evId); if (!ev || !canViewEvent(ev, user)) return sendErr(res, 404, 'Événement introuvable');
+        return sendJson(res, 200, { event: eventDto(ev, user), attendees: eventAttendees(evId) });
+      }
+      if (evId && !seg[2] && method === 'PATCH') {
+        const ev = one('SELECT * FROM events WHERE id=?', evId); if (!ev) return sendErr(res, 404, 'Événement introuvable');
+        if (ev.created_by !== user.id && !staffOf(user, ev.community_id)) return sendErr(res, 403, 'Permission refusée');
+        const b = await bodyFn();
+        const title = b.title !== undefined ? clean(b.title, 120) : ev.title;
+        if (!title) return sendErr(res, 400, 'Titre requis');
+        const starts = b.starts_at !== undefined ? String(b.starts_at) : ev.starts_at;
+        const ends = b.ends_at !== undefined ? (b.ends_at ? String(b.ends_at) : null) : ev.ends_at;
+        if (!starts || isNaN(new Date(starts))) return sendErr(res, 400, 'Date de début invalide');
+        if (ends && (isNaN(new Date(ends)) || new Date(ends) < new Date(starts))) return sendErr(res, 400, 'La date de fin doit être après le début');
+        const location = b.location !== undefined ? clean(b.location, 160) : (ev.location || '');
+        const desc = b.description !== undefined ? clean(b.description, 1000) : ev.description;
+        run('UPDATE events SET title=?, description=?, starts_at=?, ends_at=?, location=? WHERE id=?', title, desc, starts, ends, location, evId);
+        return sendJson(res, 200, { event: eventDto(one('SELECT * FROM events WHERE id=?', evId), user) });
+      }
+      if (evId && !seg[2] && method === 'DELETE') {
+        const ev = one('SELECT * FROM events WHERE id=?', evId); if (!ev) return sendErr(res, 404, 'Événement introuvable');
+        if (ev.created_by !== user.id && !staffOf(user, ev.community_id)) return sendErr(res, 403, 'Permission refusée');
+        run('DELETE FROM event_rsvps WHERE event_id=?', evId); run('DELETE FROM events WHERE id=?', evId);
+        return sendJson(res, 200, { ok: true });
       }
       if (method === 'POST') {
         const b = await bodyFn(); const title = clean(b.title, 120); const starts = b.starts_at || '';
-        if (!title || !starts) return sendErr(res, 400, 'Titre et date requis');
+        if (!title || !starts || isNaN(new Date(starts))) return sendErr(res, 400, 'Titre et date requis');
+        const ends = b.ends_at ? String(b.ends_at) : null;
+        if (ends && (isNaN(new Date(ends)) || new Date(ends) < new Date(starts))) return sendErr(res, 400, 'La date de fin doit être après le début');
         const cid = clean(b.community_id, 60) || DEFAULT_COMM;
+        if (!one('SELECT 1 x FROM communities WHERE id=?', cid)) return sendErr(res, 404, 'Communauté introuvable');
         if (!cmember(cid, user.id) && !isGlobalAdmin(user)) return sendErr(res, 403, 'Rejoignez la communauté pour créer un événement');
-        const id = rid(); run('INSERT INTO events (id,community_id,title,description,starts_at,created_by,created_at) VALUES (?,?,?,?,?,?,?)', id, cid, title, clean(b.description, 500), starts, user.id, now());
-        return sendJson(res, 201, { event: one('SELECT * FROM events WHERE id=?', id) });
+        const id = rid();
+        run('INSERT INTO events (id,community_id,title,description,starts_at,ends_at,location,created_by,created_at) VALUES (?,?,?,?,?,?,?,?,?)', id, cid, title, clean(b.description, 1000), starts, ends, clean(b.location, 160), user.id, now());
+        return sendJson(res, 201, { event: eventDto(one('SELECT * FROM events WHERE id=?', id), user) });
       }
-      if (seg[1] && method === 'DELETE') {
-        const ev = one('SELECT * FROM events WHERE id=?', seg[1]); if (!ev) return sendErr(res, 404, 'Événement introuvable');
-        if (ev.created_by !== user.id && !staffOf(user, ev.community_id)) return sendErr(res, 403, 'Permission refusée');
-        run('DELETE FROM events WHERE id=?', seg[1]); return sendJson(res, 200, { ok: true });
-      }
+      return sendErr(res, 400, 'Requête événement invalide');
     }
     if (seg[0] === 'reports' && method === 'POST') {
       const b = await bodyFn(); const type = ['post', 'message', 'comment', 'user', 'community'].includes(b.target_type) ? b.target_type : null;
@@ -1578,14 +1983,16 @@ function createSocial(ctx) {
         { q: 'Comment envoyer un fichier ?', a: 'Depuis le dashboard, cliquez sur Créer un transfert, ajoutez vos fichiers puis partagez le lien /t/…' },
         { q: 'Comment discuter en temps réel ?', a: 'Ouvrez Chat, choisissez un salon ou une communauté et écrivez : les messages arrivent instantanément.' },
         { q: 'Comment créer une communauté ?', a: 'Dans Chat, cliquez sur le bouton + de la barre des communautés, donnez un nom et une visibilité.' },
-        { q: 'Comment réinitialiser mon mot de passe ?', a: 'Sur la page de connexion, cliquez sur Mot de passe oublié et suivez le lien sécurisé.' },
+        { q: 'Comment modifier mon mot de passe ?', a: 'Dans Paramètres → Compte et sécurité, renseignez votre mot de passe actuel puis le nouveau (8 caractères minimum). La réinitialisation par e-mail est désactivée.' },
+        { q: 'Comment fonctionnent les questions / réponses ?', a: 'Publiez une question depuis le fil (bouton Question), puis choisissez la meilleure réponse avec « Accepter la réponse » dans les commentaires.' },
+        { q: 'Qu’est-ce qu’une demande de message ?', a: 'Si vous ne suivez pas encore l’expéditeur, son premier message arrive dans Demandes dans le chat. Acceptez, refusez ou bloquez-la. Vous pouvez aussi autoriser tous les messages dans Paramètres → Confidentialité.' },
         { q: 'Comment bloquer un membre ?', a: 'Sur son profil public (/u/…), utilisez Bloquer ou Sourdine.' },
       ] });
     }
     return sendErr(res, 404, 'Route sociale inconnue');
   }
 
-  return { handle, attachWs(ws, user) { hub.attach(ws, user); }, trackSession, dropSessionByToken, createResetToken, consumeResetToken, hub, ensureProfile, profileDto, ensureDefaultCommunity, setting };
+  return { handle, attachWs(ws, user) { hub.attach(ws, user); }, trackSession, dropSessionByToken, hub, ensureProfile, profileDto, ensureDefaultCommunity, setting };
 }
 
 module.exports = { createSocial };

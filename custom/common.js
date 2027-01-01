@@ -87,6 +87,10 @@
     mail: '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',
     loader: '<path d="M12 2v4"/><path d="m16.2 7.8 2.9-2.9"/><path d="M18 12h4"/><path d="m16.2 16.2 2.9 2.9"/><path d="M12 18v4"/><path d="m4.9 19.1 2.9-2.9"/><path d="M2 12h4"/><path d="m4.9 4.9 2.9 2.9"/>',
     wand: '<path d="M15 4V2"/><path d="M15 16v-2"/><path d="M8 9h2"/><path d="M20 9h2"/><path d="M17.8 11.8 19 13"/><path d="M15 9h.01"/><path d="M17.8 6.2 19 5"/><path d="m3 21 9-9"/><path d="M12.2 6.2 11 5"/>',
+    calendar: '<rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
+    checkCircle: '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
+    inbox: '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
+    pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
   };
   function icon(name, cls = '') {
     const body = P[name] || P.grid;
@@ -233,6 +237,7 @@
     { id: 'dashboard', label: 'Dashboard', icon: 'home', href: '/dashboard' },
     { id: 'chat', label: 'Chat', icon: 'message', href: '/chat' },
     { id: 'feed', label: 'Feed', icon: 'layers', href: '/feed' },
+    { id: 'calendar', label: 'Calendrier', icon: 'calendar', href: '/calendar' },
     { id: 'explore', label: 'Explorer', icon: 'globe', href: '/explore' },
     { id: 'search', label: 'Recherche', icon: 'search', href: '/search' },
     { id: 'community', label: 'Communauté', icon: 'users', href: '/community' },
@@ -259,6 +264,38 @@
   function brandSvg() {
     // Marque "L" stylisée en dégradé (SVG inline, pas d'image)
     return `<svg viewBox="0 0 32 32" fill="none"><path d="M9 5h7.2c1.1 0 1.7 1.2 1.1 2.1L12.6 14H23c1.5 0 2.3 1.8 1.3 2.9l-9.6 10.4c-.9 1-2.6.3-2.6-1V18H7.4c-1.5 0-2.3-1.8-1.3-2.9l4.2-4.6V6.4C10.3 5.6 9.7 5 9 5z" fill="#fff"/></svg>`;
+  }
+
+  const NAV_TITLES = {
+    '/dashboard': ['Dashboard', 'page'], '/chat': ['Chat', 'chat'], '/feed': ['Fil d\'actualité', 'feed'], '/calendar': ['Calendrier', 'calendar'],
+    '/explore': ['Explorer', 'explore'], '/search': ['Recherche globale', 'search'], '/creator': ['Creator Studio', 'creator'],
+    '/community': ['Communauté', 'page'], '/collections': ['Collections', 'page'], '/notifications': ['Notifications', 'page'],
+    '/transfers': ['Mes transferts', 'page'], '/files': ['Mes fichiers', 'page'], '/imports': ['Historique d\'import', 'page'],
+    '/studio': ['AI Studio', 'page'], '/media': ['Media Manager', 'page'], '/assistant': ['Assistant IA', 'page'],
+    '/settings': ['Paramètres', 'page'], '/help': ['Aide', 'page'], '/status': ['Statut du service', 'page'],
+    '/leaderboard': ['Classement', 'page'], '/moderation': ['Modération', 'page'], '/admin': ['Administration', 'page'],
+  };
+  function trackNav(path, title, kind) {
+    if (!token() || !path) return Promise.resolve();
+    if (String(path).startsWith('/login') || String(path).startsWith('/register')) return Promise.resolve();
+    return social('me/history', { method: 'POST', body: JSON.stringify({ path: String(path).slice(0, 300), title: title || path, kind: kind || 'page' }) }).catch(() => { });
+  }
+  function autoTrack() {
+    const path = location.pathname.replace(/\/+$/, '') || '/';
+    const full = path + location.search;
+    if (NAV_TITLES[path]) {
+      let title = NAV_TITLES[path][0];
+      const sp = new URLSearchParams(location.search);
+      if (path === '/search' && sp.get('q')) title = 'Recherche : ' + sp.get('q');
+      if (path === '/feed' && sp.get('hashtag')) title = 'Hashtag #' + sp.get('hashtag');
+      if (path === '/feed' && sp.get('user')) title = 'Publications d\'un membre';
+      if (path === '/feed' && sp.get('post')) title = 'Publication';
+      return trackNav(full, title, NAV_TITLES[path][1]);
+    }
+    if (/^\/u\/[^/]+$/.test(path)) return trackNav(full, 'Profil public', 'profile');
+    if (path.startsWith('/join/')) return trackNav(full, 'Invitation à une communauté', 'invite');
+    if (path === '/') return trackNav(full, 'Accueil', 'page');
+    return trackNav(full, document.title || path, 'page');
   }
 
   async function renderShell(active, { notifications = [] } = {}) {
@@ -392,6 +429,7 @@
     });
 
     initMiniChat(user);
+    autoTrack();
     return user;
   }
 
@@ -505,5 +543,5 @@
     </svg>`;
   }
 
-  window.LD = { $, $$, icon, api, social, uploadFile, listEntity, createEntity, updateEntity, deleteEntity, loadNotifications, serverFn, FN, esc, fmtBytes, fmtNum, timeAgo, initials, daysAgo, dayKey, toast, renderShell, openModal, sparkline, brandSvg, APP_ID };
+  window.LD = { $, $$, icon, api, social, uploadFile, listEntity, createEntity, updateEntity, deleteEntity, loadNotifications, serverFn, FN, esc, fmtBytes, fmtNum, timeAgo, initials, daysAgo, dayKey, toast, renderShell, openModal, sparkline, brandSvg, APP_ID, trackNav, autoTrack };
 })();

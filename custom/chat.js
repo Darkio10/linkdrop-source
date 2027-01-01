@@ -11,6 +11,7 @@
   let ME = null;
   let COMMS = [];          // communautés avec channels
   let THREADS = [];        // DM
+  let DM_REQUESTS = [];    // demandes de message en attente
   let ONLINE = new Set();
   let active = { type: 'dm', communityId: null, channelId: null, dmId: null };
   let commInfo = null, chanInfo = null, commMembers = [], invites = [], bans = [];
@@ -43,6 +44,7 @@
   }
   const roleLabel = r => r === 'owner' ? 'Propriétaire' : r === 'admin' ? 'Admin' : r === 'moderator' ? 'Modo' : '';
   const rolePill = r => r && r !== 'member' ? `<span class="pill ${r === 'owner' ? 'admin' : ''}">${esc(roleLabel(r))}</span>` : '';
+  const customRolePill = cr => cr ? `<span class="pill role-tag" style="border-color:${esc(cr.color || '#7c3aed')};color:${esc(cr.color || '#7c3aed')}">${esc(cr.name)}</span>` : '';
 
   async function init() {
     try {
@@ -72,6 +74,7 @@
     const b = await social('bootstrap');
     COMMS = b.communities || [];
     THREADS = b.threads || [];
+    DM_REQUESTS = b.dm_requests || [];
     ONLINE = new Set(b.online || []);
     ME = { ...ME, ...b.me };
     window.LD_USER = ME;
@@ -81,6 +84,7 @@
     const withCh = COMMS.find(c => (c.channels || []).length);
     if (withCh) return openChannel(withCh.id, (withCh.channels[0] || {}).id);
     if (THREADS.length) return openDm(THREADS[0].id);
+    if (DM_REQUESTS.length) return openDm(DM_REQUESTS[0].id);
     // Aucune communauté ni DM : créer automatiquement une communauté par défaut ? On affiche un état vide.
     renderEmpty();
   }
@@ -174,7 +178,7 @@
         renderSidebar();
       } else {
         // Nouvelle conversation DM créée par quelqu'un d'autre
-        social('dm/' + m.dm_id).then(r => { if (r.thread) { THREADS.push(r.thread); THREADS.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at))); sendSubscribe(); renderSidebar(); } }).catch(() => { });
+        social('dm/' + m.dm_id).then(r => { if (r.thread) { if (r.thread.is_request) { if (!DM_REQUESTS.find(t => t.id === r.thread.id)) DM_REQUESTS.unshift(r.thread); } else if (!THREADS.find(t => t.id === r.thread.id)) { THREADS.push(r.thread); THREADS.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at))); sendSubscribe(); } renderSidebar(); } }).catch(() => { });
       }
     }
   }
@@ -290,6 +294,19 @@
     }
     const visibleThreads = THREADS.filter(t => (dmArchived ? t.archived : !t.archived));
     sideHtml += `
+      ${(!dmArchived && DM_REQUESTS.length) ? `<div class="side-label dm-label req-label"><span>Demandes</span><span class="badge">${DM_REQUESTS.length}</span></div>
+        <div class="req-list">${DM_REQUESTS.map(t => {
+          const other = t.kind === 'direct' ? t.members.find(m => m.user_id !== ME.id) : null;
+          const label = other?.display_name || t.name || 'Membre';
+          return `<div class="dm-row req-row ${active.type === 'dm' && active.dmId === t.id ? 'active' : ''}" data-dm="${esc(t.id)}" title="Demande de ${esc(label)}">
+            <span class="dm-av">${av({ display_name: label, avatar: other?.avatar })}</span>
+            <span class="dm-meta"><b>${esc(label)}</b><small>${esc((t.last_message?.text || 'Demande de message').slice(0, 34))}</small></span>
+            <span class="req-actions">
+              <button class="icon-btn sm ok" data-req-accept="${esc(t.id)}" title="Accepter">${icon('check')}</button>
+              <button class="icon-btn sm danger" data-req-decline="${esc(t.id)}" title="Refuser">${icon('x')}</button>
+            </span>
+          </div>`;
+        }).join('')}</div>` : ''}
       <div class="side-label dm-label"><span>Messages privés</span><span class="side-label-actions">
         ${active.type === 'channel' ? `<button class="side-add" id="btnNewDm" title="Nouvelle discussion">${icon('plus')}</button>` : ''}
         <button class="side-add ${dmArchived ? 'on' : ''}" id="btnArchived" title="Archivées">${icon('bookmark')}</button></span></div>
@@ -312,7 +329,7 @@
     side.innerHTML = sideHtml;
 
     // events rail
-    $$('#chatRail [data-rail]').forEach(b => b.onclick = () => { active = { type: 'dm', communityId: null, channelId: null, dmId: null }; renderSidebar(); if (THREADS.length) openDm(THREADS[0].id); else renderDmEmpty(); });
+    $$('#chatRail [data-rail]').forEach(b => b.onclick = () => { active = { type: 'dm', communityId: null, channelId: null, dmId: null }; renderSidebar(); if (THREADS.length) openDm(THREADS[0].id); else if (DM_REQUESTS.length) openDm(DM_REQUESTS[0].id); else renderDmEmpty(); });
     $$('#chatRail [data-comm]').forEach(b => b.onclick = () => {
       const c = COMMS.find(x => x.id === b.dataset.comm); if (!c) return;
       const ch = (c.channels || []).find(x => x.id === lastCommunity[c.id]) || (c.channels || [])[0];
@@ -321,7 +338,9 @@
     $('#railAdd') && ($('#railAdd').onclick = openDiscoverModal);
     $$('#chatRail [data-go]').forEach(b => b.onclick = () => location.href = b.dataset.go);
     $$('#chatSide [data-chan]').forEach(b => b.onclick = () => openChannel(active.communityId, b.dataset.chan));
-    $$('#chatSide [data-dm]').forEach(b => b.onclick = () => openDm(b.dataset.dm));
+    $$('#chatSide [data-dm]').forEach(b => b.onclick = e => { if (e.target.closest('[data-req-accept],[data-req-decline]')) return; openDm(b.dataset.dm); });
+    $$('#chatSide [data-req-accept]').forEach(b => b.onclick = e => { e.stopPropagation(); respondDmRequest(b.dataset.reqAccept, 'accept'); });
+    $$('#chatSide [data-req-decline]').forEach(b => b.onclick = e => { e.stopPropagation(); respondDmRequest(b.dataset.reqDecline, 'decline'); });
     $('#btnInvite') && ($('#btnInvite').onclick = openInviteModal);
     $('#btnCommSettings') && ($('#btnCommSettings').onclick = openCommunitySettings);
     $('#btnCommDiscover') && ($('#btnCommDiscover').onclick = openDiscoverModal);
@@ -422,7 +441,7 @@
       const online = list.filter(m => ONLINE.has(m.user_id)), offline = list.filter(m => !ONLINE.has(m.user_id));
       const row = m => `<div class="memb-row" data-member="${esc(m.user_id)}">
         <span class="memb-av">${av({ display_name: m.display_name, avatar: m.avatar }, 'avatar sm')}${ONLINE.has(m.user_id) ? '<i class="presence-dot"></i>' : ''}</span>
-        <div class="memb-meta"><b>${esc(m.display_name || 'Membre')} ${rolePill(m.role)}</b><small>${esc(m.status || (ONLINE.has(m.user_id) ? 'En ligne' : 'Hors ligne'))}</small></div>
+        <div class="memb-meta"><b>${esc(m.display_name || 'Membre')} ${rolePill(m.role)} ${customRolePill(m.custom_role)}</b><small>${esc(m.status || (ONLINE.has(m.user_id) ? 'En ligne' : 'Hors ligne'))}</small></div>
         ${commInfo?.can_manage ? `<button class="icon-btn sm" data-member-menu="${esc(m.user_id)}">${icon('settings')}</button>` : ''}
       </div>`;
       el.innerHTML = `<div class="memb-head"><b>Membres</b><span>${list.length}</span></div><div class="memb-scroll">
@@ -530,6 +549,7 @@
       renderHead(); renderMembers(); renderMessages(true); renderSidebar();
       markReadDm();
       if (r.thread?.kind === 'group' && !THREADS.find(t => t.id === tid)) { THREADS.push(r.thread); sendSubscribe(); renderSidebar(); }
+      if (r.thread?.is_request && !DM_REQUESTS.find(t => t.id === tid)) { DM_REQUESTS.unshift(r.thread); renderSidebar(); }
     } catch (e) {
       if (box) box.innerHTML = `<div class="empty-state"><p>${esc(e.message || 'Conversation introuvable')}</p><a class="btn btn-ghost" href="/chat">Retour</a></div>`;
     }
@@ -538,21 +558,66 @@
 
   function activeCanSend() {
     if (active.type === 'channel') return !!(chanInfo && chanInfo.can_post);
-    if (active.type === 'dm') return !!dmInfo;
+    if (active.type === 'dm') return !!(dmInfo && dmInfo.can_send !== false && dmInfo.request_state !== 'pending');
     return false;
   }
   function setComposerForActive() {
     const comp = $('#composer'), ro = $('#chatReadonly'); if (!comp || !ro) return;
     const can = activeCanSend();
     comp.style.display = can ? '' : 'none';
-    if (!can && active.type === 'channel' && chanInfo) {
+    ro.innerHTML = '';
+    let showRo = false;
+    if (active.type === 'dm' && dmInfo) {
+      if (dmInfo.request_state === 'pending') {
+        showRo = true;
+        const other = dmInfo.members?.find(m => m.user_id !== ME.id);
+        ro.innerHTML = `<div class="req-banner"><span class="req-banner-ic">${icon('inbox')}</span><div class="req-banner-meta"><b>Demande de message</b><small>${esc(other?.display_name || 'Ce membre')} souhaite vous écrire. Acceptez pour répondre, refusez pour ignorer, ou bloquez définitivement.</small></div><div class="req-banner-actions"><button class="btn btn-primary btn-sm" id="roAcceptReq">${icon('check')} Accepter</button><button class="btn btn-ghost btn-sm" id="roDeclineReq">${icon('x')} Refuser</button><button class="btn btn-ghost btn-sm danger" id="roBlockReq">${icon('shield')} Bloquer</button></div></div>`;
+      } else if (dmInfo.awaiting_acceptance) {
+        showRo = true;
+        ro.innerHTML = `<div class="req-banner pending">${icon('clock')} Demande envoyée — en attente d'acceptation par ${esc(dmInfo.name || 'le destinataire')}. Vous pouvez préciser votre message ci-dessous.</div>`;
+      }
+    }
+    if (!can && !showRo && active.type === 'channel' && chanInfo) {
       const banned = commInfo?.banned;
       const canJoin = commInfo && !commInfo.joined && !banned && commInfo.visibility !== 'private';
       ro.innerHTML = banned ? `${icon('shield')} Vous êtes banni de cette communauté.` : (canJoin ? `${icon('lock')} Rejoignez la communauté pour écrire dans ce salon. <button class="btn btn-primary btn-sm" id="roJoin">Rejoindre</button>` : `${icon('lock')} Vous n'avez pas accès à l'envoi dans ce salon privé.`);
+      showRo = true;
       const jb = $('#roJoin'); if (jb) jb.onclick = () => joinCommunity(active.communityId);
-    } else if (!can) ro.innerHTML = '';
-    ro.style.display = (!can && ro.innerHTML) ? '' : 'none';
+    }
+    ro.style.display = showRo ? '' : 'none';
+    const acc = $('#roAcceptReq'); if (acc) acc.onclick = () => respondDmRequest(dmInfo.id, 'accept');
+    const dec = $('#roDeclineReq'); if (dec) dec.onclick = () => { if (confirm('Refuser cette demande de message ?')) respondDmRequest(dmInfo.id, 'decline'); };
+    const blk = $('#roBlockReq'); if (blk) blk.onclick = () => { if (confirm('Bloquer ce membre ? Il ne pourra plus vous écrire ni suivre votre profil.')) respondDmRequest(dmInfo.id, 'block'); };
     const input = $('#chatInput'); if (input) input.placeholder = active.type === 'dm' ? 'Écrire un message privé…' : (chanInfo ? 'Message dans #' + chanInfo.name : 'Écrire un message…');
+  }
+
+  async function respondDmRequest(tid, action) {
+    try {
+      const r = await social('dm/' + tid + '/request', { method: 'POST', body: JSON.stringify({ action }) });
+      DM_REQUESTS = DM_REQUESTS.filter(t => t.id !== tid);
+      if (action === 'accept') {
+        const dt = r.thread || (await social('dm/' + tid)).thread;
+        if (dt) {
+          const i = THREADS.findIndex(t => t.id === tid); if (i >= 0) THREADS[i] = dt; else THREADS.unshift(dt);
+          THREADS.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+          if (active.type === 'dm' && active.dmId === tid) { dmInfo = dt; THREADS = THREADS; }
+        }
+        toast('Demande acceptée — vous pouvez répondre');
+        sendSubscribe(); renderSidebar();
+        if (active.type === 'dm' && active.dmId === tid) { await openDm(tid); }
+        else if (r.thread) openDm(tid);
+      } else if (action === 'decline') {
+        THREADS = THREADS.filter(t => t.id !== tid);
+        toast('Demande refusée');
+        renderSidebar();
+        if (active.type === 'dm' && active.dmId === tid) renderDmEmpty();
+      } else {
+        THREADS = THREADS.filter(t => t.id !== tid);
+        toast('Membre bloqué');
+        renderSidebar();
+        if (active.type === 'dm' && active.dmId === tid) renderDmEmpty();
+      }
+    } catch (e) { fail(e); }
   }
 
   async function joinCommunity(cid) {
@@ -942,9 +1007,55 @@
         <label class="field"><span>Visibilité</span><select class="input" id="csVis"><option value="public" ${commInfo.visibility !== 'private' ? 'selected' : ''}>Publique</option><option value="private" ${commInfo.visibility === 'private' ? 'selected' : ''}>Privée</option></select></label>
       </div>
       ${canEditComm ? `<button class="btn btn-primary btn-block" id="csSave">${icon('check')} Enregistrer les modifications</button>` : ''}
+      <div class="memb-label">Rôles personnalisés</div>
+      <div id="csRoles"><small class="muted">Chargement…</small></div>
       <div class="memb-label">Bans actifs</div>
       <div id="csBans">${(bans || []).length ? bans.map(b => `<div class="inv-row"><span>${esc(b.user_id.slice(0, 8))}… ${b.banned_until ? 'jusqu\'au ' + new Date(b.banned_until).toLocaleString('fr-FR') : 'permanent'} ${b.reason ? '· ' + esc(b.reason) : ''}</span><button class="btn btn-ghost btn-sm" data-unban="${esc(b.user_id)}">Débannir</button></div>`).join('') : '<small class="muted">Aucun membre banni.</small>'}</div>
       <div class="modal-actions">${isOwner ? `<button class="btn btn-danger" id="csDelete">${icon('trash')} Supprimer la communauté</button>` : ''}<button class="btn btn-ghost" data-close-modal>Fermer</button></div>`);
+    const canManageRoles = isOwner || commInfo.role === 'admin' || ME.role === 'admin';
+    const rolesEl = $('#csRoles', m.root);
+    let customRoles = [];
+    const drawRoles = () => {
+      if (!rolesEl) return;
+      if (!canManageRoles) { rolesEl.innerHTML = '<small class="muted">Seuls le propriétaire et les administrateurs peuvent gérer les rôles personnalisés.</small>'; return; }
+      rolesEl.innerHTML = (customRoles.length ? customRoles.map(r => `<div class="role-row" data-rid="${esc(r.id)}">
+          <span class="role-swatch" style="background:${esc(r.color || '#7c3aed')}"></span>
+          <div class="role-meta"><input class="input input-sm role-name" data-role-name="${esc(r.id)}" maxlength="30" value="${esc(r.name)}"/><small>${r.can_manage ? 'Peut gérer les salons et membres' : 'Membre simple'} · ${r.can_post ? 'Peut publier' : 'Lecture seule'}</small></div>
+          <label class="check-inline"><input type="checkbox" data-role-manage="${esc(r.id)}" ${r.can_manage ? 'checked' : ''}/> Gérer</label>
+          <label class="check-inline"><input type="checkbox" data-role-post="${esc(r.id)}" ${r.can_post ? 'checked' : ''}/> Publier</label>
+          <input type="color" class="input-color" data-role-color="${esc(r.id)}" value="${esc(r.color || '#7c3aed')}" title="Couleur du rôle"/>
+          <button class="btn btn-primary btn-sm" data-role-save="${esc(r.id)}">${icon('check')}</button>
+          <button class="icon-btn sm danger" data-role-del="${esc(r.id)}" title="Supprimer le rôle">${icon('trash')}</button>
+        </div>`).join('') : '<small class="muted">Aucun rôle personnalisé. Créez-en un pour attribuer des permissions fines (gestion, publication, visibilité par salon).</small>') + `
+        <div class="role-new">
+          <input class="input input-sm" id="roleNewName" maxlength="30" placeholder="Nom du rôle (ex. Créateur, VIP)"/>
+          <input type="color" class="input-color" id="roleNewColor" value="#7c3aed" title="Couleur"/>
+          <label class="check-inline"><input type="checkbox" id="roleNewManage"/> Gérer</label>
+          <label class="check-inline"><input type="checkbox" id="roleNewPost" checked/> Publier</label>
+          <button class="btn btn-primary btn-sm" id="roleNewAdd">${icon('plus')} Créer le rôle</button>
+        </div>`;
+      $$('[data-role-save]', rolesEl).forEach(b => b.onclick = async () => {
+        const id = b.dataset.roleSave;
+        try {
+          const r = await social('communities/' + cid + '/roles/' + id, { method: 'PATCH', body: JSON.stringify({ name: $(`[data-role-name="${id}"]`, rolesEl).value.trim(), color: $(`[data-role-color="${id}"]`, rolesEl).value, can_manage: $(`[data-role-manage="${id}"]`, rolesEl).checked, can_post: $(`[data-role-post="${id}"]`, rolesEl).checked }) });
+          const idx = customRoles.findIndex(x => x.id === id); if (idx >= 0) customRoles[idx] = r.role;
+          toast('Rôle mis à jour'); drawRoles();
+        } catch (e) { fail(e); }
+      });
+      $$('[data-role-del]', rolesEl).forEach(b => b.onclick = async () => {
+        if (!confirm('Supprimer ce rôle ? Les membres qui le portent redeviendront membres simples.')) return;
+        try { await social('communities/' + cid + '/roles/' + b.dataset.roleDel, { method: 'DELETE' }); customRoles = customRoles.filter(x => x.id !== b.dataset.roleDel); commMembers.forEach(mm => { if (mm.custom_role?.id === b.dataset.roleDel) { mm.custom_role_id = null; mm.custom_role = null; } }); toast('Rôle supprimé'); drawRoles(); renderMembers(); } catch (e) { fail(e); }
+      });
+      const addBtn = $('#roleNewAdd', rolesEl);
+      if (addBtn) addBtn.onclick = async () => {
+        const name = $('#roleNewName', rolesEl).value.trim(); if (name.length < 2) return toast('Nom du rôle trop court', 'err');
+        try {
+          const r = await social('communities/' + cid + '/roles', { method: 'POST', body: JSON.stringify({ name, color: $('#roleNewColor', rolesEl).value, can_manage: $('#roleNewManage', rolesEl).checked, can_post: $('#roleNewPost', rolesEl).checked }) });
+          customRoles.push(r.role); toast('Rôle créé'); drawRoles();
+        } catch (e) { fail(e); }
+      };
+    };
+    social('communities/' + cid + '/roles').then(r => { customRoles = r.roles || []; drawRoles(); }).catch(() => { if (rolesEl) rolesEl.innerHTML = '<small class="muted">Rôles indisponibles.</small>'; });
     $('#csSave', m.root) && ($('#csSave', m.root).onclick = async () => {
       try {
         const r = await social('communities/' + cid, { method: 'PATCH', body: JSON.stringify({ name: $('#csName', m.root).value, description: $('#csDesc', m.root).value, icon: $('#csIcon', m.root).value, visibility: $('#csVis', m.root).value }) });
@@ -993,6 +1104,7 @@
       <label class="field"><span>Description</span><input class="input" id="chsDesc" maxlength="200" value="${esc(ch.description || '')}"/></label>
       <label class="field"><span>Visibilité</span><select class="input" id="chsVis"><option value="public" ${ch.visibility !== 'private' ? 'selected' : ''}>Public</option><option value="private" ${ch.visibility === 'private' ? 'selected' : ''}>Privé</option></select></label>
       <div class="field" id="chsMembersWrap" style="display:${ch.visibility === 'private' ? '' : 'none'}"><span>Membres autorisés (salon privé)</span><div class="check-list" id="chsMembers">${commMembers.filter(x => x.user_id !== ME.id).map(x => `<label class="check-row"><input type="checkbox" value="${esc(x.user_id)}"/><span>${esc(x.display_name || 'Membre')}</span></label>`).join('')}</div></div>
+      <div class="field"><span>Permissions par rôle dans ce salon</span><div id="chsPerms" class="perm-list"><small class="muted">Chargement des permissions…</small></div><small class="muted">Les permissions personnalisées remplacent les valeurs par défaut du salon. « Réinitialiser » retire la personnalisation.</small></div>
       <div class="modal-actions"><button class="btn btn-danger" id="chsDelete">${icon('trash')} Supprimer le salon</button><button class="btn btn-primary" id="chsSave">${icon('check')} Enregistrer</button></div>`);
     $('#chsVis', m.root).onchange = e => { $('#chsMembersWrap', m.root).style.display = e.target.value === 'private' ? '' : 'none'; };
     // pré-cocher les membres autorisés
@@ -1000,9 +1112,37 @@
       const ids = new Set((r.members || []).map(x => x.user_id));
       $$('#chsMembers input', m.root).forEach(i => { if (ids.has(i.value)) i.checked = true; });
     }).catch(() => { });
+    let perms = [];
+    const permsEl = $('#chsPerms', m.root);
+    const drawPerms = () => {
+      if (!permsEl) return;
+      permsEl.innerHTML = perms.map(p => `<div class="perm-row ${p.overridden ? 'overridden' : ''}" data-target="${esc(p.target)}">
+          <span class="perm-role">${p.color ? `<i class="role-swatch" style="background:${esc(p.color)}"></i>` : ''}<b>${esc(p.label)}</b>${p.overridden ? '<span class="pill">personnalisé</span>' : ''}</span>
+          <label class="check-inline"><input type="checkbox" data-perm-view ${p.can_view ? 'checked' : ''}/> Voir</label>
+          <label class="check-inline"><input type="checkbox" data-perm-post ${p.can_post ? 'checked' : ''}/> Écrire</label>
+          <button class="btn btn-ghost btn-sm" data-perm-reset ${p.overridden ? '' : 'disabled'}>Réinitialiser</button>
+        </div>`).join('');
+      $$('.perm-row', permsEl).forEach(row => {
+        const t = row.dataset.target;
+        const sync = () => { row.classList.add('overridden'); row.querySelector('[data-perm-reset]').disabled = false; if (!row.querySelector('.perm-role .pill')) row.querySelector('.perm-role').insertAdjacentHTML('beforeend', '<span class="pill">personnalisé</span>'); };
+        $('[data-perm-view]', row).onchange = sync;
+        $('[data-perm-post]', row).onchange = sync;
+        $('[data-perm-reset]', row).onclick = async () => {
+          try {
+            await social('channels/' + ch.id + '/permissions', { method: 'PUT', body: JSON.stringify({ permissions: [{ target: t, reset: true }] }) });
+            const r = await social('channels/' + ch.id + '/permissions'); perms = r.permissions || []; drawPerms(); toast('Permission réinitialisée');
+          } catch (e) { fail(e); }
+        };
+      });
+    };
+    social('channels/' + ch.id + '/permissions').then(r => { perms = r.permissions || []; drawPerms(); }).catch(e => { if (permsEl) permsEl.innerHTML = `<small class="muted">${esc(e.message || 'Permissions indisponibles')}</small>`; });
     $('#chsSave', m.root).onclick = async () => {
       try {
         await social('channels/' + ch.id, { method: 'PATCH', body: JSON.stringify({ name: $('#chsName', m.root).value, description: $('#chsDesc', m.root).value, visibility: $('#chsVis', m.root).value }) });
+        if (perms.length) {
+          const items = $$('.perm-row', permsEl).filter(row => row.classList.contains('overridden')).map(row => ({ target: row.dataset.target, can_view: $('[data-perm-view]', row).checked, can_post: $('[data-perm-post]', row).checked }));
+          if (items.length) await social('channels/' + ch.id + '/permissions', { method: 'PUT', body: JSON.stringify({ permissions: items }) });
+        }
         const vis = $('#chsVis', m.root).value;
         if (vis === 'private') {
           const wanted = $$('#chsMembers input:checked', m.root).map(i => i.value);
@@ -1026,11 +1166,13 @@
 
   async function openMemberMenu(uid) {
     const target = commMembers.find(m => m.user_id === uid); if (!target) return;
+    let customRoles = [];
+    try { customRoles = (await social('communities/' + active.communityId + '/roles')).roles || []; } catch { }
     const myRole = (commInfo?.owner_id === ME.id) ? 'owner' : (cmemberRole() || (ME.role === 'admin' ? 'admin' : 'member'));
     const canManage = commInfo?.can_manage;
     const canRole = myRole === 'owner' || myRole === 'admin' || ME.role === 'admin';
     const m = D.openModal(`<div class="modal-head"><h3>${esc(target.display_name || 'Membre')}</h3><button class="icon-btn" data-close-modal>${icon('x')}</button></div>
-      <div class="modal-profile">${av({ display_name: target.display_name, avatar: target.avatar }, 'avatar lg')}<div><b>${esc(target.display_name || 'Membre')} ${rolePill(target.role)}</b><span>${esc(target.status || '')}</span></div></div>
+      <div class="modal-profile">${av({ display_name: target.display_name, avatar: target.avatar }, 'avatar lg')}<div><b>${esc(target.display_name || 'Membre')} ${rolePill(target.role)} ${customRolePill(target.custom_role)}</b><span>${esc(target.status || '')}</span></div></div>
       <div class="modal-actions" style="flex-direction:column;align-items:stretch">
         ${uid !== ME.id ? `<button class="btn btn-ghost" id="mmProfile">${icon('user')} Voir le profil</button><button class="btn btn-ghost" id="mmDm">${icon('message')} Envoyer un message privé</button>` : ''}
         ${(canManage && uid !== ME.id && target.role !== 'owner') ? `
@@ -1038,7 +1180,9 @@
             <option value="member" ${target.role === 'member' ? 'selected' : ''}>Membre</option>
             <option value="moderator" ${target.role === 'moderator' ? 'selected' : ''}>Modérateur</option>
             ${(myRole === 'owner' || ME.role === 'admin' || myRole === 'admin') ? `<option value="admin" ${target.role === 'admin' ? 'selected' : ''}>Administrateur</option>` : ''}
-          </select></label><button class="btn btn-primary" id="mmRoleSave">${icon('check')} Appliquer le rôle</button>` : ''}
+          </select></label>
+          ${customRoles.length ? `<label class="field"><span>Rôle personnalisé</span><select class="input" id="mmCustomRole"><option value="">Aucun</option>${customRoles.map(r => `<option value="${esc(r.id)}" ${target.custom_role_id === r.id ? 'selected' : ''}>${esc(r.name)}${r.can_manage ? ' (gestion)' : ''}${!r.can_post ? ' (lecture seule)' : ''}</option>`).join('')}</select></label>` : ''}
+          <button class="btn btn-primary" id="mmRoleSave">${icon('check')} Appliquer le rôle</button>` : ''}
           <button class="btn btn-ghost" id="mmKick">${icon('userMinus')} Expulser de la communauté</button>
           <label class="field"><span>Bannissement temporaire (minutes, 0 = permanent)</span><input class="input" id="mmBanMin" type="number" min="0" value="1440"/></label>
           <label class="field"><span>Raison du bannissement</span><input class="input" id="mmBanReason" maxlength="200"/></label>
@@ -1046,10 +1190,15 @@
       </div>`);
     $('#mmProfile', m.root) && ($('#mmProfile', m.root).onclick = () => location.href = '/u/' + uid);
     const dmBtn = $('#mmDm', m.root);
-    if (dmBtn) dmBtn.onclick = async () => { try { const r = await social('dm', { method: 'POST', body: JSON.stringify({ user_id: uid }) }); m.close(); if (!THREADS.find(t => t.id === r.thread.id)) { THREADS.unshift(r.thread); sendSubscribe(); } openDm(r.thread.id); } catch (e) { fail(e); } };
+    if (dmBtn) dmBtn.onclick = async () => { try { const r = await social('dm', { method: 'POST', body: JSON.stringify({ user_id: uid }) }); m.close(); if (r.thread?.is_request) { if (!DM_REQUESTS.find(t => t.id === r.thread.id)) DM_REQUESTS.unshift(r.thread); } else if (!THREADS.find(t => t.id === r.thread.id)) { THREADS.unshift(r.thread); sendSubscribe(); } renderSidebar(); openDm(r.thread.id); if (r.requested) toast('Demande de message envoyée'); } catch (e) { fail(e); } };
     const roleSave = $('#mmRoleSave', m.root);
     if (roleSave) roleSave.onclick = async () => {
-      try { const r = await social('communities/' + active.communityId + '/members/' + uid + '/role', { method: 'POST', body: JSON.stringify({ role: $('#mmRole', m.root).value }) }); target.role = r.role; m.close(); renderMembers(); toast('Rôle mis à jour'); } catch (e) { fail(e); }
+      try {
+        const payload = { role: $('#mmRole', m.root).value };
+        const crSel = $('#mmCustomRole', m.root); if (crSel) payload.custom_role_id = crSel.value || null;
+        const r = await social('communities/' + active.communityId + '/members/' + uid + '/role', { method: 'POST', body: JSON.stringify(payload) });
+        target.role = r.role; target.custom_role_id = r.custom_role_id || null; target.custom_role = r.custom_role || null; m.close(); renderMembers(); toast('Rôle mis à jour');
+      } catch (e) { fail(e); }
     };
     const kick = $('#mmKick', m.root);
     if (kick) kick.onclick = async () => {
@@ -1089,7 +1238,7 @@
           <button class="btn btn-ghost btn-sm" data-dm="${esc(u.id)}">${icon('message')} Écrire</button>
         </div>`).join('') : `<div class="empty-state"><p>Aucun membre trouvé.</p></div>`;
         $$('[data-dm]', list).forEach(b => b.onclick = async () => {
-          try { const r = await social('dm', { method: 'POST', body: JSON.stringify({ user_id: b.dataset.dm }) }); m.close(); if (!THREADS.find(t => t.id === r.thread.id)) { THREADS.unshift(r.thread); } sendSubscribe(); renderSidebar(); openDm(r.thread.id); } catch (e) { fail(e); }
+          try { const r = await social('dm', { method: 'POST', body: JSON.stringify({ user_id: b.dataset.dm }) }); m.close(); if (r.thread?.is_request) { if (!DM_REQUESTS.find(t => t.id === r.thread.id)) DM_REQUESTS.unshift(r.thread); } else if (!THREADS.find(t => t.id === r.thread.id)) { THREADS.unshift(r.thread); } sendSubscribe(); renderSidebar(); openDm(r.thread.id); if (r.requested) toast('Demande de message envoyée'); } catch (e) { fail(e); }
         });
       } catch (e) { list.innerHTML = `<div class="empty-state"><p>${esc(e.message)}</p></div>`; }
     };

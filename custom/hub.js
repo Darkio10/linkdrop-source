@@ -11,7 +11,8 @@
   const S = {
     page: 'feed', tab: 'latest', q: '', hashtag: '', userId: '', focusPost: '',
     posts: [], comments: {}, openComments: new Set(), reply: {}, viewed: new Set(),
-    compMedia: null, compPoll: false, myPosts: [], creatorTab: 'all', myUploads: [],
+    compMedia: null, compPoll: false, compKind: 'post', myPosts: [], creatorTab: 'all', myUploads: [],
+    collections: [], calDate: null, calEvents: [], calCommunity: '',
   };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
@@ -35,7 +36,7 @@
 
   async function init() {
     const path = location.pathname.replace(/\/+$/, '') || '/';
-    S.page = path.startsWith('/join') ? 'join' : path === '/explore' ? 'explore' : path === '/search' ? 'search' : path === '/creator' ? 'creator' : 'feed';
+    S.page = path.startsWith('/join') ? 'join' : path === '/explore' ? 'explore' : path === '/search' ? 'search' : path === '/creator' ? 'creator' : path === '/calendar' ? 'calendar' : 'feed';
     const params = new URLSearchParams(location.search);
     if (params.get('tab')) S.tab = params.get('tab');
     if (params.get('q')) S.q = params.get('q');
@@ -65,6 +66,7 @@
     if (S.page === 'search') return renderSearchPage();
     if (S.page === 'creator') return renderCreatorPage();
     if (S.page === 'join') return renderJoinPage();
+    if (S.page === 'calendar') return renderCalendarPage();
   }
 
   /* ============================================================
@@ -101,10 +103,11 @@
 
   function postCard(p) {
     const a = p.author || { display_name: 'Membre', id: p.user_id };
-    const statusPill = p.status === 'draft' ? `<span class="pill">${icon('edit')} Brouillon</span>` : p.status === 'scheduled' ? `<span class="pill">${icon('clock')} Programmé · ${esc(prettyDate(p.scheduled_at))}</span>` : '';
+    const statusPill = p.status === 'draft' ? `<span class="pill">${icon('edit')} Brouillon</span>` : p.status === 'scheduled' ? `<span class="pill">${icon('clock')} Programmé · ${esc(prettyDate(p.scheduled_at))}</span>` : (p.kind === 'question' ? `<span class="pill q-pill">${icon('info')} Question</span>` : '') + (p.accepted_comment_id ? `<span class="pill success">${icon('checkCircle')} Résolue</span>` : '');
     const mainText = p.repost && !p.text ? '' : (p.text ? `<div class="pc-text">${linkify(p.text)}</div>` : '');
     return `<article class="post-card card ${p.pinned ? 'is-pinned' : ''}" data-post="${esc(p.id)}">
       ${p.pinned ? `<div class="pc-pin">${icon('bookmark')} Épinglé</div>` : ''}
+      ${p.kind === 'question' ? `<div class="q-flag">${icon('info')} Question de la communauté${p.accepted_comment_id ? ` · <b>résolue</b>` : ' · en attente de réponse'}</div>` : ''}
       <header class="pc-head">
         <a href="/u/${esc(p.user_id)}">${av(a)}</a>
         <div class="pc-meta">
@@ -113,6 +116,7 @@
         </div>
         <div class="pc-menu">
           ${p.mine ? `<button class="icon-btn sm" data-act="pin" data-id="${esc(p.id)}" title="${p.pinned ? 'Désépingler' : 'Épingler'}">${icon('bookmark')}</button>` : ''}
+          ${p.mine ? `<button class="icon-btn sm" data-act="collect" data-id="${esc(p.id)}" title="Ajouter à une collection">${icon('bookmarkPlus')}</button>` : ''}
           <button class="icon-btn sm" data-act="copy" data-id="${esc(p.id)}" title="Copier le lien">${icon('link')}</button>
           ${p.mine || ME.role === 'admin' ? `<button class="icon-btn sm danger" data-act="delete" data-id="${esc(p.id)}" title="Supprimer">${icon('trash')}</button>` : `<button class="icon-btn sm" data-act="report" data-id="${esc(p.id)}" title="Signaler">${icon('flag')}</button>`}
         </div>
@@ -133,14 +137,19 @@
   }
 
   function commentNode(c, p) {
-    return `<div class="cmt ${c.parent_id ? 'cmt-child' : ''}" data-cmt="${esc(c.id)}">
+    const canAccept = p.kind === 'question' && (p.mine || ME.role === 'admin');
+    return `<div class="cmt ${c.parent_id ? 'cmt-child' : ''} ${c.accepted ? 'accepted' : ''}" data-cmt="${esc(c.id)}">
       <a href="/u/${esc(c.user_id)}">${av(c.author, 'avatar sm')}</a>
       <div class="cmt-body">
         <div class="cmt-head"><a href="/u/${esc(c.user_id)}"><b>${esc(c.author?.display_name || 'Membre')}</b></a>${badgeHtml(c.author)}<time>${timeAgo(c.created_at)}</time>
+          ${c.accepted ? `<span class="pill success">${icon('checkCircle')} Réponse acceptée</span>` : ''}
           ${c.mine || ME.role === 'admin' ? `<button class="icon-btn sm danger" data-act="del-comment" data-pid="${esc(p.id)}" data-cid="${esc(c.id)}" title="Supprimer">${icon('trash')}</button>` : ''}
         </div>
         <p>${linkify(c.text)}</p>
-        <button class="cmt-reply-btn" data-act="reply-to" data-pid="${esc(p.id)}" data-cid="${esc(c.id)}" data-cname="${esc(c.author?.display_name || 'Membre')}">${icon('arrowLeft')} Répondre</button>
+        <div class="cmt-tools">
+          <button class="cmt-reply-btn" data-act="reply-to" data-pid="${esc(p.id)}" data-cid="${esc(c.id)}" data-cname="${esc(c.author?.display_name || 'Membre')}">${icon('arrowLeft')} Répondre</button>
+          ${canAccept ? `<button class="cmt-accept-btn ${c.accepted ? 'on' : ''}" data-act="accept-answer" data-pid="${esc(p.id)}" data-cid="${esc(c.id)}">${icon('checkCircle')} ${c.accepted ? 'Réponse acceptée' : 'Accepter la réponse'}</button>` : ''}
+        </div>
         ${(c.replies || []).length ? `<div class="cmt-replies">${c.replies.map(r => commentNode(r, p)).join('')}</div>` : ''}
       </div>
     </div>`;
@@ -233,6 +242,14 @@
       } else if (act === 'copy') {
         const url = location.origin + '/feed?post=' + p.id;
         try { await navigator.clipboard.writeText(url); toast('Lien copié dans le presse-papiers'); } catch { toast(url, 'info', 7000); }
+      } else if (act === 'accept-answer') {
+        const r = await social('posts/' + p.id + '/accept', { method: 'POST', body: JSON.stringify({ comment_id: btn.dataset.cid }) });
+        if (r.post) Object.assign(p, r.post);
+        toast(r.accepted ? 'Réponse acceptée ✓' : 'Réponse retirée');
+        const cr = await social('posts/' + p.id + '/comments');
+        S.comments[p.id] = cr.comments || []; p.comments = cr.count || 0; remountPosts();
+      } else if (act === 'collect') {
+        openAddToCollectionModal(p.id);
       } else if (act === 'report') {
         openReportModal('post', p.id);
       }
@@ -293,7 +310,7 @@
   /* ============================================================
      FEED
      ============================================================ */
-  const FEED_TABS = [['latest', 'Pour vous', 'layers'], ['following', 'Abonnements', 'users'], ['trending', 'Tendances', 'flame'], ['saved', 'Favoris', 'bookmark']];
+  const FEED_TABS = [['latest', 'Pour vous', 'layers'], ['questions', 'Questions', 'info'], ['following', 'Abonnements', 'users'], ['trending', 'Tendances', 'flame'], ['saved', 'Favoris', 'bookmark']];
 
   async function renderFeedPage() {
     const c = $('#content');
@@ -370,6 +387,7 @@
       <div class="comp-foot">
         <div class="comp-tools">
           <input type="file" id="compFile" accept="image/*,video/*" hidden/>
+          <button class="comp-kind-btn ${S.compKind === 'question' ? 'on' : ''}" id="compQuestion" type="button" title="Poser une question à la communauté">${icon('info')} Question</button>
           <button class="icon-btn sm" id="compPickFile" type="button" title="Ajouter une image ou une vidéo">${icon('image')}</button>
           <button class="icon-btn sm" id="compPollBtn" type="button" title="Créer un sondage">${icon('chart')}</button>
           <select class="input sm comp-status" id="compStatus" title="Statut de la publication">
@@ -389,7 +407,10 @@
     const ta = $('#compText', root), file = $('#compFile', root), status = $('#compStatus', root), when = $('#compWhen', root), send = $('#compSend', root);
     const sync = () => {
       when.style.display = status.value === 'scheduled' ? '' : 'none';
-      send.innerHTML = status.value === 'draft' ? `${icon('edit')} Enregistrer le brouillon` : status.value === 'scheduled' ? `${icon('clock')} Programmer` : `${icon('send')} Publier`;
+      root.classList.toggle('is-question', S.compKind === 'question');
+      const qb = $('#compQuestion', root); if (qb) qb.classList.toggle('on', S.compKind === 'question');
+      ta.placeholder = S.compKind === 'question' ? 'Posez votre question à la communauté…' : `Quoi de neuf, ${(ME.display_name || 'membre').split(' ')[0]} ? Partagez une idée, un média ou un sondage…`;
+      send.innerHTML = status.value === 'draft' ? `${icon('edit')} Enregistrer le brouillon` : status.value === 'scheduled' ? `${icon('clock')} Programmer` : S.compKind === 'question' ? `${icon('send')} Poser la question` : `${icon('send')} Publier`;
       root.classList.toggle('has-poll', S.compPoll);
       const poll = $('#compPoll', root); if (poll) poll.style.display = S.compPoll ? '' : 'none';
       const pm = $('#compMedia', root);
@@ -413,6 +434,7 @@
       finally { file.value = ''; }
     };
     $('#compPollBtn', root).onclick = () => { S.compPoll = !S.compPoll; sync(); };
+    const qBtn = $('#compQuestion', root); if (qBtn) qBtn.onclick = () => { S.compKind = S.compKind === 'question' ? 'post' : 'question'; sync(); ta.focus(); };
     $('#compAddOpt', root).onclick = () => {
       const wrap = $('#compPollOpts', root);
       if (wrap.querySelectorAll('input').length >= 6) return toast('6 options maximum', 'info');
@@ -435,14 +457,15 @@
         const d = new Date(when.value); if (isNaN(d) || d.getTime() <= Date.now()) { toast('La date de programmation doit être dans le futur', 'err'); return; }
         scheduled_at = d.toISOString();
       }
-      const body = { text, status: st, scheduled_at, media_url: S.compMedia?.url || null, media_type: S.compMedia?.type || null };
+      const body = { text, status: st, scheduled_at, media_url: S.compMedia?.url || null, media_type: S.compMedia?.type || null, kind: S.compKind };
       if (poll) body.poll = poll;
       send.disabled = true;
       try {
         const r = await social('posts', { method: 'POST', body: JSON.stringify(body) });
-        ta.value = ''; S.compMedia = null; S.compPoll = false; when.value = ''; status.value = 'published'; sync();
-        toast(st === 'draft' ? 'Brouillon enregistré dans le Creator Studio' : st === 'scheduled' ? 'Publication programmée' : 'Publication publiée 🎉');
-        if (st === 'published' && S.tab === 'latest' && !S.hashtag && !S.userId) { S.posts.unshift(r.post); mountPosts($('#postList')); if (S.posts.length > 40) S.posts.pop(); }
+        const wasKind = S.compKind;
+        ta.value = ''; S.compMedia = null; S.compPoll = false; S.compKind = 'post'; when.value = ''; status.value = 'published'; sync();
+        toast(st === 'draft' ? 'Brouillon enregistré dans le Creator Studio' : st === 'scheduled' ? 'Publication programmée' : (wasKind === 'question' ? 'Question publiée 🎉' : 'Publication publiée 🎉'));
+        if (st === 'published' && (S.tab === 'latest' || (S.tab === 'questions' && wasKind === 'question')) && !S.hashtag && !S.userId) { S.posts.unshift(r.post); mountPosts($('#postList')); if (S.posts.length > 40) S.posts.pop(); }
         else toast('Retrouvez-la dans le Creator Studio', 'info');
         loadAside();
       } catch (e) { fail(e); }
@@ -499,27 +522,41 @@
     if (add) add.onclick = openCreateEventModal;
   }
 
-  async function openCreateEventModal() {
+  async function openCreateEventModal(ev) {
     let comms = [];
     try { comms = (await social('communities?mine=1')).communities || []; } catch { }
-    const now = new Date(Date.now() + 3600000);
+    const base = ev && ev.starts_at ? new Date(ev.starts_at) : new Date(Date.now() + 3600000);
     const pad = n => String(n).padStart(2, '0');
-    const def = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
-    const m = D.openModal(`<div class="modal-head"><h3>Créer un événement</h3><button class="icon-btn" data-close-modal>${icon('x')}</button></div>
-      <label class="field"><span>Titre</span><input class="input" id="evTitle" maxlength="120" placeholder="Ex. Soirée jeux vidéo"/></label>
-      <label class="field"><span>Description</span><textarea class="input" id="evDesc" rows="3" maxlength="500"></textarea></label>
+    const local = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const def = local(isNaN(base) ? new Date(Date.now() + 3600000) : base);
+    const defEnd = ev && ev.ends_at ? local(new Date(ev.ends_at)) : '';
+    const curComm = ev?.community_id || '';
+    const m = D.openModal(`<div class="modal-head"><h3>${ev ? 'Modifier l\'événement' : 'Créer un événement'}</h3><button class="icon-btn" data-close-modal>${icon('x')}</button></div>
+      <label class="field"><span>Titre</span><input class="input" id="evTitle" maxlength="120" placeholder="Ex. Soirée jeux vidéo" value="${esc(ev?.title || '')}"/></label>
+      <label class="field"><span>Description</span><textarea class="input" id="evDesc" rows="3" maxlength="1000">${esc(ev?.description || '')}</textarea></label>
       <div class="field-row">
-        <label class="field"><span>Date et heure</span><input class="input" type="datetime-local" id="evWhen" value="${def}"/></label>
-        <label class="field"><span>Communauté</span><select class="input" id="evComm">${comms.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('') || '<option value="">Aucune</option>'}</select></label>
+        <label class="field"><span>Début</span><input class="input" type="datetime-local" id="evWhen" value="${def}"/></label>
+        <label class="field"><span>Fin (optionnel)</span><input class="input" type="datetime-local" id="evEnd" value="${defEnd}"/></label>
       </div>
-      <div class="modal-actions"><button class="btn btn-ghost" data-close-modal>Annuler</button><button class="btn btn-primary" id="evCreate">${icon('plus')} Créer l'événement</button></div>`);
+      <div class="field-row">
+        <label class="field"><span>Lieu (optionnel)</span><input class="input" id="evLoc" maxlength="160" placeholder="Ex. En ligne, Discord, Paris…" value="${esc(ev?.location || '')}"/></label>
+        <label class="field"><span>Communauté</span><select class="input" id="evComm" ${ev ? 'disabled' : ''}>${ev ? (comm => comm ? `<option value="${esc(comm.id)}">${esc(comm.name)}</option>` : `<option value="${esc(ev.community_id || '')}">${esc(ev.community_name || 'Communauté')}</option>`)(comms.find(c => c.id === ev.community_id)) : (comms.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('') || '<option value="">Aucune</option>')}</select></label>
+      </div>
+      <div class="modal-actions"><button class="btn btn-ghost" data-close-modal>Annuler</button><button class="btn btn-primary" id="evCreate">${icon(ev ? 'check' : 'plus')} ${ev ? 'Enregistrer' : "Créer l'événement"}</button></div>`);
     $('#evCreate', m.root).onclick = async () => {
       const title = $('#evTitle', m.root).value.trim(); const wh = $('#evWhen', m.root).value;
       if (!title || !wh) return toast('Titre et date requis', 'err');
+      const endVal = $('#evEnd', m.root).value;
+      const payload = { title, description: $('#evDesc', m.root).value, starts_at: new Date(wh).toISOString(), ends_at: endVal ? new Date(endVal).toISOString() : null, location: $('#evLoc', m.root).value.trim() };
+      if (!ev) payload.community_id = $('#evComm', m.root).value || undefined;
       try {
-        const r = await social('events', { method: 'POST', body: JSON.stringify({ title, description: $('#evDesc', m.root).value, starts_at: new Date(wh).toISOString(), community_id: $('#evComm', m.root).value || undefined }) });
-        m.close(); toast('Événement créé'); BOOT.events = [...(BOOT.events || []), { ...r.event }];
-        const el = $('#feedAside'); if (el) { el.innerHTML = asideHtml(); bindAside(el); } else if ($('#exploreBody')) renderExploreTab(S.tab);
+        const r = ev ? await social('events/' + ev.id, { method: 'PATCH', body: JSON.stringify(payload) }) : await social('events', { method: 'POST', body: JSON.stringify(payload) });
+        m.close(); toast(ev ? 'Événement mis à jour' : 'Événement créé');
+        if (ev) { const old = (S.calEvents || []).find(x => x.id === ev.id); if (old) Object.assign(old, r.event); }
+        else if (!ev) { BOOT.events = [...(BOOT.events || []), { ...r.event }]; if (S.page === 'calendar') { S.calEvents = [...(S.calEvents || []), r.event]; renderCalendarBody(); } }
+        const el = $('#feedAside'); if (el) { el.innerHTML = asideHtml(); bindAside(el); }
+        else if ($('#exploreBody')) renderExploreTab(S.tab);
+        else if ($('#calBody')) loadCalendar();
       } catch (e) { fail(e); }
     };
   }
@@ -593,20 +630,185 @@
       } else if (tab === 'events') {
         const r = await social('events');
         const evs = r.events || [];
-        body.innerHTML = `<div class="section-title">${icon('clock')} Événements à venir <button class="btn btn-primary btn-sm" id="evCreate2">${icon('plus')} Créer un événement</button></div>
+        body.innerHTML = `<div class="section-title">${icon('clock')} Événements à venir <span class="spacer"></span><button class="btn btn-ghost btn-sm" id="evGoCal">${icon('calendar')} Calendrier complet</button><button class="btn btn-primary btn-sm" id="evCreate2">${icon('plus')} Créer un événement</button></div>
           <div class="ev-grid">${evs.map(e => {
             const d = new Date(e.starts_at);
-            return `<div class="ev-card card"><div class="ev-date big"><b>${isNaN(d) ? '?' : d.getDate()}</b><span>${isNaN(d) ? '' : d.toLocaleDateString('fr-FR', { month: 'short' })}</span></div>
-              <div class="ev-meta"><b>${esc(e.title)}</b><small>${esc(prettyDate(e.starts_at))}${e.community_name ? ' · ' + esc(e.community_name) : ''}</small><p>${esc(e.description || '')}</p></div>
-              ${e.created_by === ME.id ? `<button class="icon-btn sm danger" data-evdel="${esc(e.id)}" title="Supprimer">${icon('trash')}</button>` : ''}</div>`;
+            return `<div class="ev-card card" data-evopen="${esc(e.id)}"><div class="ev-date big"><b>${isNaN(d) ? '?' : d.getDate()}</b><span>${isNaN(d) ? '' : d.toLocaleDateString('fr-FR', { month: 'short' })}</span></div>
+              <div class="ev-meta"><b>${esc(e.title)}</b><small>${esc(prettyDate(e.starts_at))}${e.ends_at ? ' → ' + esc(new Date(e.ends_at).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })) : ''}${e.community_name ? ' · ' + esc(e.community_name) : ''}${e.location ? ' · ' + esc(e.location) : ''}</small><p>${esc(e.description || '')}</p>
+              <div class="ev-card-foot"><span class="pill">${icon('users')} ${e.rsvp_count || 0} participant${(e.rsvp_count || 0) > 1 ? 's' : ''}</span>${e.my_rsvp ? `<span class="pill success">${e.my_rsvp === 'going' ? 'Je participe' : 'Intéressé'}</span>` : ''}</div></div>
+              ${e.can_manage ? `<button class="icon-btn sm danger" data-evdel="${esc(e.id)}" title="Supprimer">${icon('trash')}</button>` : ''}</div>`;
           }).join('') || `<div class="empty-state"><div class="big">${icon('clock')}</div><h3>Aucun événement à venir</h3><p>Organisez le prochain rendez-vous de votre communauté.</p></div>`}</div>`;
-        $('#evCreate2') && ($('#evCreate2').onclick = openCreateEventModal);
+        $('#evCreate2') && ($('#evCreate2').onclick = () => openCreateEventModal());
+        $('#evGoCal') && ($('#evGoCal').onclick = () => { location.href = '/calendar'; });
+        $$('[data-evopen]', body).forEach(c => c.onclick = e => { if (!e.target.closest('[data-evdel]')) openEventModal(c.dataset.evopen); });
         $$('[data-evdel]', body).forEach(b => b.onclick = async () => {
           if (!confirm('Supprimer cet événement ?')) return;
           try { await social('events/' + b.dataset.evdel, { method: 'DELETE' }); toast('Événement supprimé'); renderExploreTab('events'); } catch (e) { fail(e); }
         });
       }
     } catch (e) { body.innerHTML = `<div class="empty-state"><div class="big">${icon('alert')}</div><h3>Erreur de chargement</h3><p>${esc(e.message)}</p><button class="btn btn-primary" onclick="location.reload()">Réessayer</button></div>`; }
+  }
+
+  /* ============================================================
+     CALENDRIER
+     ============================================================ */
+  const EV_MONTHS = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
+  const EV_DAYS = ['lun', 'mar', 'mer', 'jeu', 'ven', 'sam', 'dim'];
+  const evDayKey = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+  async function renderCalendarPage() {
+    const c = $('#content');
+    S.calDate = new Date(); S.calDate.setDate(1);
+    c.innerHTML = `
+      <div class="page-head">
+        <div><h1>Calendrier</h1><p>Événements des communautés : participants, lieux et réponses en un coup d'œil.</p></div>
+        <div class="page-head-actions"><button class="btn btn-ghost btn-sm" id="calGoExplore">${icon('clock')} Événements Explorer</button><button class="btn btn-primary" id="calCreate">${icon('plus')} Créer un événement</button></div>
+      </div>
+      <div class="cal-layout">
+        <div class="cal-main card">
+          <div class="cal-toolbar">
+            <div class="cal-nav"><button class="icon-btn" id="calPrev" title="Mois précédent">${icon('arrowLeft')}</button><button class="btn btn-ghost btn-sm" id="calToday">Aujourd'hui</button><button class="icon-btn" id="calNext" title="Mois suivant">${icon('arrowRight')}</button></div>
+            <h2 class="cal-title" id="calTitle"></h2>
+            <div class="cal-filters">
+              <label class="check-inline"><input type="checkbox" id="calMine"/> Mes événements</label>
+              <select class="input input-sm" id="calComm"><option value="">Toutes les communautés</option></select>
+            </div>
+          </div>
+          <div class="cal-grid" id="calGrid"></div>
+          <div class="cal-legend"><span class="cal-dot going"></span> Je participe <span class="cal-dot interested"></span> Intéressé(e) <span class="cal-dot mine"></span> Mes événements</div>
+        </div>
+        <aside class="cal-side">
+          <div class="card cal-upcoming-head"><h2>${icon('clock')} À venir</h2><div id="calUpcoming" class="cal-upcoming"><div class="chat-loading">${icon('refresh')} Chargement…</div></div></div>
+        </aside>
+      </div>`;
+    $('#calCreate').onclick = () => openCreateEventModal();
+    $('#calGoExplore').onclick = () => { location.href = '/explore?tab=events'; };
+    $('#calPrev').onclick = () => { S.calDate.setMonth(S.calDate.getMonth() - 1); loadCalendar(); };
+    $('#calNext').onclick = () => { S.calDate.setMonth(S.calDate.getMonth() + 1); loadCalendar(); };
+    $('#calToday').onclick = () => { S.calDate = new Date(); S.calDate.setDate(1); loadCalendar(); };
+    $('#calMine').onchange = () => loadCalendar();
+    $('#calComm').onchange = () => { S.calCommunity = $('#calComm').value; renderCalendarBody(); };
+    try {
+      const comms = (await social('communities')).communities || [];
+      const sel = $('#calComm');
+      if (sel) sel.innerHTML = `<option value="">Toutes les communautés</option>` + comms.map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('');
+    } catch { }
+    await loadCalendar();
+  }
+
+  async function loadCalendar() {
+    const grid = $('#calGrid'); if (!grid) return;
+    try {
+      const r = await social('events');
+      S.calEvents = r.events || [];
+      renderCalendarBody();
+    } catch (e) {
+      grid.innerHTML = `<div class="empty-state small"><p>${esc(e.message)}</p><button class="btn btn-primary btn-sm" onclick="location.reload()">Réessayer</button></div>`;
+    }
+  }
+
+  function renderCalendarBody() {
+    const grid = $('#calGrid'); if (!grid) return;
+    const mineOnly = !!$('#calMine')?.checked;
+    const all = (S.calEvents || []).filter(e => (!S.calCommunity || e.community_id === S.calCommunity) && (!mineOnly || e.can_manage || e.my_rsvp));
+    const d = S.calDate || new Date();
+    const y = d.getFullYear(), mo = d.getMonth();
+    const title = $('#calTitle'); if (title) title.textContent = `${EV_MONTHS[mo]} ${y}`;
+    const first = new Date(y, mo, 1);
+    let offset = first.getDay() - 1; if (offset < 0) offset = 6; // Monday start
+    const startDate = new Date(y, mo, 1 - offset);
+    const todayKey = evDayKey(new Date());
+    const cells = [];
+    for (let i = 0; i < 42; i++) {
+      const day = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + i);
+      const key = evDayKey(day);
+      const inMonth = day.getMonth() === mo;
+      const dayEvents = all.filter(e => evDayKey(new Date(e.starts_at)) === key).sort((a, b) => String(a.starts_at).localeCompare(String(b.starts_at)));
+      const maxShow = 3;
+      cells.push(`<div class="cal-cell ${inMonth ? '' : 'out'} ${key === todayKey ? 'today' : ''}" data-day="${key}">
+        <div class="cal-cell-head"><span class="cal-daynum">${day.getDate()}</span>${dayEvents.length ? `<span class="cal-count">${dayEvents.length}</span>` : ''}</div>
+        <div class="cal-events">${dayEvents.slice(0, maxShow).map(e => {
+          const t = new Date(e.starts_at);
+          const cls = [e.my_rsvp === 'going' ? 'going' : e.my_rsvp === 'interested' ? 'interested' : '', e.can_manage ? 'mine' : ''].filter(Boolean).join(' ');
+          return `<button class="cal-ev ${cls}" data-ev="${esc(e.id)}" title="${esc(e.title)} — ${esc(prettyDate(e.starts_at))}"><span class="cal-ev-time">${isNaN(t) ? '' : t.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}</span><span class="cal-ev-title">${esc(e.title)}</span></button>`;
+        }).join('')}${dayEvents.length > maxShow ? `<button class="cal-more" data-day-more="${key}">+${dayEvents.length - maxShow} autre${dayEvents.length - maxShow > 1 ? 's' : ''}</button>` : ''}</div>
+      </div>`);
+    }
+    grid.innerHTML = `<div class="cal-dow-row">${EV_DAYS.map(x => `<div class="cal-dow">${x}</div>`).join('')}</div><div class="cal-weeks">${cells.join('')}</div>`;
+    $$('[data-ev]', grid).forEach(b => b.onclick = e => { e.stopPropagation(); openEventModal(b.dataset.ev); });
+    $$('[data-day-more]', grid).forEach(b => b.onclick = e => { e.stopPropagation(); const key = b.dataset.dayMore; const list = all.filter(e => evDayKey(new Date(e.starts_at)) === key); openDayModal(key, list); });
+    $$('.cal-cell', grid).forEach(c => c.ondblclick = () => { const day = new Date(c.dataset.day + 'T12:00:00'); S.calDate = new Date(day.getFullYear(), day.getMonth(), 1); });
+    const upcoming = all.filter(e => new Date(e.ends_at || e.starts_at).getTime() >= Date.now() - 3600000).sort((a, b) => String(a.starts_at).localeCompare(String(b.starts_at))).slice(0, 8);
+    const up = $('#calUpcoming');
+    if (up) up.innerHTML = upcoming.length ? upcoming.map(e => {
+      const dt = new Date(e.starts_at);
+      return `<button class="cal-up-row" data-ev="${esc(e.id)}"><span class="ev-date"><b>${isNaN(dt) ? '?' : dt.getDate()}</b><span>${isNaN(dt) ? '' : dt.toLocaleDateString('fr-FR', { month: 'short' })}</span></span><span class="cal-up-meta"><b>${esc(e.title)}</b><small>${esc(prettyDate(e.starts_at))}${e.location ? ' · ' + esc(e.location) : ''}</small><small>${e.rsvp_count || 0} participant${(e.rsvp_count || 0) > 1 ? 's' : ''}${e.my_rsvp ? ' · ' + (e.my_rsvp === 'going' ? 'vous participez' : 'intéressé(e)') : ''}</small></span></button>`;
+    }).join('') : '<small class="muted">Aucun événement à venir pour ce filtre.</small>';
+    if (up) $$('[data-ev]', up).forEach(b => b.onclick = () => openEventModal(b.dataset.ev));
+  }
+
+  function openDayModal(key, list) {
+    const dt = new Date(key + 'T12:00:00');
+    const m = D.openModal(`<div class="modal-head"><h3>${dt.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</h3><button class="icon-btn" data-close-modal>${icon('x')}</button></div>
+      <div class="cal-day-list">${list.map(e => `<div class="cal-day-row"><div><b>${esc(e.title)}</b><small>${new Date(e.starts_at).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}${e.location ? ' · ' + esc(e.location) : ''} · ${e.rsvp_count || 0} participant(s)</small></div><button class="btn btn-ghost btn-sm" data-ev="${esc(e.id)}">Ouvrir</button></div>`).join('')}</div>
+      <div class="modal-actions"><button class="btn btn-ghost" data-close-modal>Fermer</button></div>`);
+    $$('[data-ev]', m.root).forEach(b => b.onclick = () => { m.close(); openEventModal(b.dataset.ev); });
+  }
+
+  async function openEventModal(id) {
+    const m = D.openModal(`<div class="modal-head"><h3 id="evModalTitle">Événement</h3><button class="icon-btn" data-close-modal>${icon('x')}</button></div><div id="evModalBody" class="ev-modal-body"><div class="chat-loading">${icon('refresh')} Chargement…</div></div><div class="modal-actions" id="evModalActions"><button class="btn btn-ghost" data-close-modal>Fermer</button></div>`);
+    const load = async () => {
+      const body = $('#evModalBody', m.root); if (!body) return;
+      try {
+        const r = await social('events/' + id); const e = r.event;
+        const start = new Date(e.starts_at), end = e.ends_at ? new Date(e.ends_at) : null;
+        const fmt = d => isNaN(d) ? '—' : d.toLocaleString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+        $('#evModalTitle', m.root).textContent = e.title;
+        body.innerHTML = `<div class="ev-detail-meta">
+            <span class="pill">${icon('calendar')} ${esc(fmt(start))}${end && !isNaN(end) ? ' → ' + esc(end.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })) : ''}</span>
+            ${e.location ? `<span class="pill">${icon('pin')} ${esc(e.location)}</span>` : ''}
+            ${e.community_name ? `<span class="pill">${icon('users')} ${esc(e.community_name)}</span>` : ''}
+            ${e.my_rsvp ? `<span class="pill success">${e.my_rsvp === 'going' ? 'Je participe' : 'Intéressé(e)'}</span>` : ''}
+          </div>
+          ${e.description ? `<p class="ev-detail-desc">${esc(e.description)}</p>` : ''}
+          <div class="ev-rsvp-row">
+            <button class="btn ${e.my_rsvp === 'going' ? 'btn-primary' : 'btn-ghost'} btn-sm" data-rsvp="going">${icon('checkCircle')} Je participe (${e.going_count || 0})</button>
+            <button class="btn ${e.my_rsvp === 'interested' ? 'btn-primary' : 'btn-ghost'} btn-sm" data-rsvp="interested">${icon('star')} Intéressé(e) (${e.interested_count || 0})</button>
+            ${e.my_rsvp ? `<button class="btn btn-ghost btn-sm" data-rsvp="none">${icon('x')} Retirer ma réponse</button>` : ''}
+          </div>
+          <div class="ev-attendees"><b>${icon('users')} Participants (${(r.attendees || []).length})</b>
+            ${(r.attendees || []).length ? `<div class="ev-att-list">${r.attendees.map(a => `<a class="ev-att" href="/u/${esc(a.user_id)}"><span class="avatar sm">${esc(initials(a.display_name))}</span><span>${esc(a.display_name)}</span>${a.status === 'interested' ? '<small class="muted">intéressé(e)</small>' : ''}</a>`).join('')}</div>` : '<small class="muted">Personne pour le moment.</small>'}
+          </div>`;
+        $$('[data-rsvp]', body).forEach(b => b.onclick = async () => {
+          try {
+            const rr = await social('events/' + id + '/rsvp', { method: 'POST', body: JSON.stringify({ status: b.dataset.rsvp }) });
+            const cur = (S.calEvents || []).find(x => x.id === id); if (cur) Object.assign(cur, rr.event);
+            BOOT.events = (BOOT.events || []).map(x => x.id === id ? rr.event : x);
+            toast(b.dataset.rsvp === 'going' ? 'Inscription confirmée ✓' : b.dataset.rsvp === 'interested' ? 'Marqué comme intéressé(e)' : 'Réponse retirée');
+            load();
+            if (S.page === 'calendar') renderCalendarBody();
+            if ($('#exploreBody') && S.tab === 'events') renderExploreTab('events');
+          } catch (err) { fail(err); }
+        });
+        const actions = $('#evModalActions', m.root);
+        if (actions && e.can_manage && !$('#evEditBtn', actions)) {
+          actions.insertAdjacentHTML('afterbegin', `<button class="btn btn-ghost danger" id="evDelBtn">${icon('trash')} Supprimer</button><button class="btn btn-ghost" id="evEditBtn">${icon('edit')} Modifier</button>`);
+          $('#evEditBtn', actions).onclick = () => { m.close(); openCreateEventModal(e); };
+          $('#evDelBtn', actions).onclick = async () => {
+            if (!confirm('Supprimer cet événement ?')) return;
+            try {
+              await social('events/' + id, { method: 'DELETE' });
+              S.calEvents = (S.calEvents || []).filter(x => x.id !== id);
+              BOOT.events = (BOOT.events || []).filter(x => x.id !== id);
+              m.close(); toast('Événement supprimé');
+              if (S.page === 'calendar') renderCalendarBody();
+              if ($('#exploreBody') && S.tab === 'events') renderExploreTab('events');
+            } catch (err) { fail(err); }
+          };
+        }
+      } catch (err) { body.innerHTML = `<div class="empty-state small"><p>${esc(err.message)}</p></div>`; }
+    };
+    await load();
   }
 
   /* ============================================================
@@ -693,7 +895,10 @@
 
   async function loadCreator() {
     const body = $('#creatorBody'); if (!body) return;
-    try { const r = await social('posts?mine=1&limit=80'); S.myPosts = r.posts || []; renderCreatorBody(); }
+    try {
+      const [r, cr] = await Promise.all([social('posts?mine=1&limit=80'), social('collections').catch(() => ({ collections: [] }))]);
+      S.myPosts = r.posts || []; S.collections = cr.collections || []; renderCreatorBody();
+    }
     catch (e) { body.innerHTML = `<div class="empty-state"><div class="big">${icon('alert')}</div><h3>Impossible de charger le studio</h3><p>${esc(e.message)}</p><button class="btn btn-primary" onclick="location.reload()">Réessayer</button></div>`; }
   }
 
@@ -719,6 +924,8 @@
           <div class="hub-tabs" id="creatorTabs">${CREATOR_TABS.map(([id, label]) => `<button class="hub-tab ${S.creatorTab === id ? 'active' : ''}" data-ctab="${id}">${label} <span class="count-badge">${id === 'all' ? posts.length : st(id).length}</span></button>`).join('')}</div>
           <div id="creatorList" class="creator-list"></div>
           ${top.length ? `<div class="section-title">${icon('trendingUp')} Meilleures publications</div><div class="top-posts">${top.map(p => `<a class="top-post card" href="/feed?post=${esc(p.id)}"><p>${esc((p.text || 'Média').slice(0, 110))}</p><div class="tp-metrics"><span>${icon('eye')} ${p.view_count || 0}</span><span>${icon('heart')} ${p.likes || 0}</span><span>${icon('message')} ${p.comments || 0}</span></div></a>`).join('')}</div>` : ''}
+          <div class="section-title">${icon('bookmark')} Mes collections de publications <button class="btn btn-ghost btn-sm" id="crNewCollection">${icon('plus')} Nouvelle collection</button></div>
+          <div class="coll-grid" id="crCollections"></div>
           <div class="section-title">${icon('image')} Médias</div>
           <div class="card media-box">
             <div class="media-upload-row">
@@ -763,6 +970,7 @@
           <div class="cr-metrics"><span>${icon('eye')} ${p.view_count || 0}</span><span>${icon('heart')} ${p.likes || 0}</span><span>${icon('message')} ${p.comments || 0}</span><span>${icon('refresh')} ${p.reposts || 0}</span></div>
           <div class="cr-actions">
             ${p.status !== 'published' ? `<button class="btn btn-ghost btn-sm" data-cact="publish" data-pid="${esc(p.id)}">${icon('send')} Publier</button>` : `<a class="btn btn-ghost btn-sm" href="/feed?post=${esc(p.id)}">${icon('external')} Voir</a>`}
+            <button class="btn btn-ghost btn-sm" data-cact="collect" data-pid="${esc(p.id)}">${icon('bookmarkPlus')} Collection</button>
             <button class="btn btn-ghost btn-sm" data-cact="edit" data-pid="${esc(p.id)}">${icon('edit')} Modifier</button>
             <button class="icon-btn sm danger" data-cact="delete" data-pid="${esc(p.id)}" title="Supprimer">${icon('trash')}</button>
           </div>
@@ -777,6 +985,7 @@
       if (!post) return;
       const act = btn.dataset.cact;
       if (act === 'edit') return openPostEditor(post);
+      if (act === 'collect') return openAddToCollectionModal(post.id);
       if (act === 'publish') {
         try { await social('posts/' + post.id, { method: 'PATCH', body: JSON.stringify({ status: 'published', scheduled_at: null }) }); toast('Publication publiée 🎉'); loadCreator(); } catch (err) { fail(err); }
       } else if (act === 'delete') {
@@ -801,6 +1010,8 @@
       finally { file.value = ''; }
     };
     renderUploads();
+    renderCreatorCollections();
+    const nc = $('#crNewCollection'); if (nc) nc.onclick = () => openCollectionForm(null);
     $$('[data-cact="copy-media"]').forEach(b => b.onclick = () => copyText(b.dataset.url, b.dataset.url.startsWith('http') ? '' : location.origin));
     // IA
     $('#aiGo').onclick = async () => {
@@ -819,6 +1030,116 @@
         $('#aiCopy').onclick = () => copyText($('#aiResult').value);
       } catch (err) { fail(err); }
       finally { btn.disabled = false; btn.innerHTML = old; }
+    };
+  }
+
+  /* ---------------- Collections de publications (Creator Studio) ---------------- */
+  function renderCreatorCollections() {
+    const el = $('#crCollections'); if (!el) return;
+    const cols = S.collections || [];
+    el.innerHTML = cols.length ? cols.map(c => `<div class="coll-card card" data-cid="${esc(c.id)}">
+      <div class="coll-head"><span class="coll-ic">${icon(c.visibility === 'public' ? 'globe' : 'lock')}</span><div><b>${esc(c.name)}</b><small>${c.visibility === 'public' ? 'Publique' : 'Privée'} · ${c.item_count || 0} publication${(c.item_count || 0) > 1 ? 's' : ''}</small></div></div>
+      ${c.description ? `<p class="coll-desc">${esc(c.description)}</p>` : ''}
+      <div class="coll-preview">${(c.preview || []).length ? (c.preview || []).map(p => `<div class="coll-prev-row">${icon(p.media_type === 'video' ? 'video' : p.media_type === 'image' ? 'image' : 'file')}<span>${esc(p.text || 'Média')}</span></div>`).join('') : '<small class="muted">Collection vide — ajoutez des publications depuis leur menu.</small>'}</div>
+      <div class="coll-actions">
+        <button class="btn btn-ghost btn-sm" data-coll-open="${esc(c.id)}">${icon('eye')} Ouvrir</button>
+        <button class="btn btn-ghost btn-sm" data-coll-edit="${esc(c.id)}">${icon('edit')} Modifier</button>
+        <button class="icon-btn sm danger" data-coll-del="${esc(c.id)}" title="Supprimer">${icon('trash')}</button>
+      </div>
+    </div>`).join('') : `<div class="empty-state small"><div class="big">${icon('bookmark')}</div><h3>Aucune collection</h3><p>Regroupez vos meilleures publications en collections thématiques.</p><button class="btn btn-primary btn-sm" id="crNewCollection2">${icon('plus')} Créer une collection</button></div>`;
+    const nc2 = $('#crNewCollection2', el); if (nc2) nc2.onclick = () => openCollectionForm(null);
+    $$('[data-coll-open]', el).forEach(b => b.onclick = () => openCollectionModal(b.dataset.collOpen));
+    $$('[data-coll-edit]', el).forEach(b => b.onclick = () => openCollectionForm(S.collections.find(c => c.id === b.dataset.collEdit)));
+    $$('[data-coll-del]', el).forEach(b => b.onclick = async () => {
+      if (!confirm('Supprimer cette collection ? Les publications ne seront pas supprimées.')) return;
+      try { await social('collections/' + b.dataset.collDel, { method: 'DELETE' }); S.collections = S.collections.filter(c => c.id !== b.dataset.collDel); toast('Collection supprimée'); renderCreatorCollections(); } catch (e) { fail(e); }
+    });
+  }
+
+  function openCollectionForm(col) {
+    const m = D.openModal(`<div class="modal-head"><h3>${col ? 'Modifier la collection' : 'Nouvelle collection'}</h3><button class="icon-btn" data-close-modal>${icon('x')}</button></div>
+      <label class="field"><span>Nom</span><input class="input" id="colName" maxlength="60" value="${esc(col?.name || '')}" placeholder="Ex. Meilleurs tutoriels"/></label>
+      <label class="field"><span>Description</span><textarea class="input" id="colDesc" rows="2" maxlength="300">${esc(col?.description || '')}</textarea></label>
+      <label class="field"><span>Visibilité</span><select class="input" id="colVis"><option value="private" ${col?.visibility !== 'public' ? 'selected' : ''}>Privée — visible par vous uniquement</option><option value="public" ${col?.visibility === 'public' ? 'selected' : ''}>Publique — visible sur votre profil</option></select></label>
+      <div class="modal-actions"><button class="btn btn-ghost" data-close-modal>Annuler</button><button class="btn btn-primary" id="colSave">${icon('check')} Enregistrer</button></div>`);
+    $('#colSave', m.root).onclick = async () => {
+      const body = { name: $('#colName', m.root).value.trim(), description: $('#colDesc', m.root).value.trim(), visibility: $('#colVis', m.root).value };
+      if (body.name.length < 2) return toast('Nom trop court (2 caractères minimum)', 'err');
+      try {
+        if (col) await social('collections/' + col.id, { method: 'PATCH', body: JSON.stringify(body) });
+        else await social('collections', { method: 'POST', body: JSON.stringify(body) });
+        const r = await social('collections'); S.collections = r.collections || [];
+        m.close(); toast(col ? 'Collection mise à jour' : 'Collection créée');
+        if ($('#crCollections')) renderCreatorCollections();
+      } catch (e) { fail(e); }
+    };
+  }
+
+  async function openCollectionModal(id) {
+    const m = D.openModal(`<div class="modal-head"><h3 id="collModalTitle">Collection</h3><button class="icon-btn" data-close-modal>${icon('x')}</button></div><div id="collectionModalBody" class="coll-modal-body"><div class="chat-loading">${icon('refresh')} Chargement…</div></div><div class="modal-actions"><button class="btn btn-ghost" data-close-modal>Fermer</button></div>`);
+    const load = async () => {
+      const body = $('#collectionModalBody', m.root); if (!body) return;
+      try {
+        const r = await social('collections/' + id); const c = r.collection;
+        $('#collModalTitle', m.root).textContent = c.name;
+        body.innerHTML = `<div class="coll-modal-meta"><span class="pill">${c.visibility === 'public' ? icon('globe') + ' Publique' : icon('lock') + ' Privée'}</span> <span class="muted small">${c.item_count} publication${c.item_count > 1 ? 's' : ''}</span>${c.description ? `<p class="muted">${esc(c.description)}</p>` : ''}</div>
+          <div class="coll-items">${(c.items || []).length ? c.items.map(p => `<div class="coll-item" data-post="${esc(p.id)}">
+            <div class="coll-item-head"><b>${esc(p.author?.display_name || 'Moi')}</b><small>${timeAgo(p.created_at)}</small><span class="pill">${p.kind === 'question' ? 'Question' : p.status === 'draft' ? 'Brouillon' : p.status === 'scheduled' ? 'Programmé' : 'Publiée'}</span></div>
+            <p>${esc((p.text || 'Média sans texte').slice(0, 240))}</p>
+            ${p.repost ? `<small class="muted">Repartage de ${esc(p.repost.author?.display_name || 'Membre')}</small>` : ''}
+            <div class="coll-item-actions"><a class="btn btn-ghost btn-sm" href="/feed?post=${esc(p.id)}">${icon('external')} Ouvrir</a><button class="btn btn-ghost btn-sm" data-coll-remove="${esc(p.id)}">${icon('x')} Retirer</button></div>
+          </div>`).join('') : `<div class="empty-state small"><p>Cette collection est vide. Ajoutez des publications depuis leur menu « Ajouter à une collection » ou depuis l'onglet Toutes.</p></div>`}</div>`;
+        $$('[data-coll-remove]', body).forEach(b => b.onclick = async () => {
+          try {
+            await social('collections/' + id + '/items', { method: 'DELETE', body: JSON.stringify({ post_id: b.dataset.collRemove }) });
+            toast('Publication retirée de la collection');
+            const rr = await social('collections'); S.collections = rr.collections || [];
+            if ($('#crCollections')) renderCreatorCollections();
+            load();
+          } catch (e) { fail(e); }
+        });
+      } catch (e) { body.innerHTML = `<div class="empty-state small"><p>${esc(e.message)}</p></div>`; }
+    };
+    load();
+  }
+
+  async function openAddToCollectionModal(postId) {
+    let cols = [], inCols = new Set();
+    try {
+      const [r, pr] = await Promise.all([social('collections'), social('posts/' + postId).catch(() => ({ post: null }))]);
+      cols = r.collections || []; if (pr.post) inCols = new Set(pr.post.collection_ids || []); else if (S.posts.find(p => p.id === postId)) inCols = new Set(S.posts.find(p => p.id === postId).collection_ids || []);
+    } catch (e) { return fail(e); }
+    const m = D.openModal(`<div class="modal-head"><h3>Ajouter à une collection</h3><button class="icon-btn" data-close-modal>${icon('x')}</button></div>
+      <p class="muted small">Cochez les collections dans lesquelles ranger cette publication.</p>
+      <div id="addColList" class="check-list coll-pick-list"></div>
+      <div class="coll-new-row"><input class="input" id="addColName" maxlength="60" placeholder="Nouvelle collection…"/><button class="btn btn-primary btn-sm" id="addColCreate">${icon('plus')} Créer et ajouter</button></div>
+      <div class="modal-actions"><button class="btn btn-primary" id="addColDone">${icon('check')} Terminé</button></div>`);
+    const draw = () => {
+      const el = $('#addColList', m.root); if (!el) return;
+      el.innerHTML = cols.length ? cols.map(c => `<label class="check-row"><input type="checkbox" data-colid="${esc(c.id)}" ${inCols.has(c.id) ? 'checked' : ''}/><span>${esc(c.name)} <small class="muted">(${c.item_count || 0})</small></span></label>`).join('') : '<small class="muted">Aucune collection pour le moment — créez-en une ci-dessous.</small>';
+      $$('input[data-colid]', el).forEach(cb => cb.onchange = async () => {
+        const cid = cb.dataset.colid;
+        try {
+          if (cb.checked) { await social('collections/' + cid + '/items', { method: 'POST', body: JSON.stringify({ post_id: postId }) }); inCols.add(cid); toast('Ajouté à la collection'); }
+          else { await social('collections/' + cid + '/items', { method: 'DELETE', body: JSON.stringify({ post_id: postId }) }); inCols.delete(cid); toast('Retiré de la collection'); }
+          const c = cols.find(x => x.id === cid); if (c) c.item_count = Math.max(0, (c.item_count || 0) + (cb.checked ? 1 : -1));
+        } catch (e) { cb.checked = !cb.checked; fail(e); }
+      });
+    };
+    draw();
+    $('#addColCreate', m.root).onclick = async () => {
+      const inp = $('#addColName', m.root); const name = inp.value.trim(); if (name.length < 2) return toast('Nom trop court', 'err');
+      try {
+        const r = await social('collections', { method: 'POST', body: JSON.stringify({ name, visibility: 'private' }) });
+        cols.unshift(r.collection);
+        if (r.collection?.id) { await social('collections/' + r.collection.id + '/items', { method: 'POST', body: JSON.stringify({ post_id: postId }) }); inCols.add(r.collection.id); if (cols[0]) cols[0].item_count = 1; }
+        inp.value = ''; toast('Collection créée et publication ajoutée'); draw();
+      } catch (e) { fail(e); }
+    };
+    $('#addColDone', m.root).onclick = async () => {
+      try { const r = await social('collections'); S.collections = r.collections || []; } catch { }
+      const p = S.posts.find(x => x.id === postId); if (p) { p.collection_ids = Array.from(inCols); const pp = S.myPosts.find(x => x.id === postId); if (pp) pp.collection_ids = Array.from(inCols); }
+      m.close(); if ($('#crCollections')) renderCreatorCollections();
     };
   }
 

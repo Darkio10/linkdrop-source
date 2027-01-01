@@ -584,38 +584,6 @@ async function handleAuth(req, res, appId, action, params) {
       const token = issueToken(row.id); social.trackSession(row.id, token, req);
       return sendJson(res, 200, { access_token: token, user: publicUser(row) });
     }
-    case 'reset-password-request': {
-      const email = String(body.email || '').toLowerCase().trim();
-      const row = q.userByEmail.get(email);
-      if (row) {
-        const token = social.createResetToken(row.id);
-        const base = (process.env.APP_URL || `http://${req.headers.host || 'localhost'}`).replace(/\/$/, '');
-        const link = base + '/reset-password?token=' + token;
-        let sent = false;
-        if (process.env.RESEND_API_KEY) {
-          try {
-            const rr = await fetch('https://api.resend.com/emails', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.RESEND_API_KEY },
-              body: JSON.stringify({ from: process.env.MAIL_FROM || 'LinkDrop <onboarding@resend.dev>', to: email, subject: 'Réinitialiser votre mot de passe LinkDrop', text: `Lien de réinitialisation (valable 30 minutes) : ${link}` }),
-            });
-            sent = rr.ok;
-          } catch { }
-        }
-        if (!sent) return sendJson(res, 200, { success: true, reset_token: token, reset_url: link, delivery: 'direct' });
-      }
-      return sendJson(res, 200, { success: true });
-    }
-    case 'reset-password': {
-      const token = body.token || body.reset_token;
-      const newPassword = body.new_password || body.password;
-      if (token) {
-        const r = social.consumeResetToken(token, newPassword);
-        if (r.error) return sendErr(res, 400, r.error);
-        return sendJson(res, 200, { success: true });
-      }
-      return sendErr(res, 400, 'Jeton de réinitialisation requis');
-    }
     case 'change-password': {
       const user = authUser(req);
       if (!user) return sendErr(res, 401, 'Authentication required');
@@ -1151,7 +1119,6 @@ function handleChatWs(req, socket, room, connId) {
 const PAGES = {
   '/': 'index.html', '/browse': 'pages/browse.html', '/import': 'pages/import.html',
   '/chat': 'pages/chat.html', '/login': 'pages/login.html', '/register': 'pages/register.html',
-  '/forgot-password': 'pages/forgot-password.html', '/reset-password': 'pages/reset-password.html',
 };
 const AUTHED_SHELL = 'pages/dashboard.html'; // coquille générique des pages protégées
 const AUTHED_ROUTES = ['/dashboard', '/transfers', '/files', '/favorites', '/imports',
@@ -1318,10 +1285,9 @@ const server = http.createServer(async (req, res) => {
     }
     // Social Platform 2.0 — pages custom
     if (p === '/chat' || p === '/chat/') return serveHtml(res, path.join(CUSTOM_DIR, 'chat.html'));
-    if (/^\/(feed|explore|search|creator|join)\/?$/.test(p) || p.startsWith('/join/')) return serveHtml(res, path.join(CUSTOM_DIR, 'hub.html'));
+    if (/^\/(feed|explore|search|creator|join|calendar)\/?$/.test(p) || p.startsWith('/join/')) return serveHtml(res, path.join(CUSTOM_DIR, 'hub.html'));
     if (/^\/(settings|help|status|leaderboard)\/?$/.test(p)) return serveHtml(res, path.join(CUSTOM_DIR, 'account.html'));
     if (p === '/admin' || p === '/admin/') return serveHtml(res, path.join(CUSTOM_DIR, 'admin.html'));
-    if (p === '/forgot-password' || p === '/reset-password') return serveHtml(res, path.join(CUSTOM_DIR, 'auth-reset.html'));
 
     // --- assets statiques -----------------------------------------------------
     if (p.startsWith('/assets/') || p.startsWith('/static/') || p === '/favicon.ico') {
@@ -1331,7 +1297,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // --- MFA / code email supprimés : renvoi vers la connexion ----------------
-    if (p === '/mfa') {
+    if (p === '/mfa' || p === '/forgot-password' || p === '/reset-password') {
       res.writeHead(302, { location: '/login' });
       return res.end();
     }
