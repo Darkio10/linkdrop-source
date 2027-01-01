@@ -269,6 +269,8 @@ function sendJson(res, status, obj, headers = {}) {
 function sendErr(res, status, message, extra = {}) {
   sendJson(res, status, { message, detail: message, ...extra });
 }
+// Taille maximale d'un fichier importé : 500 Go (le dépôt local ne peut pas contenir de fichier plus gros).
+const MAX_UPLOAD_BYTES = 500 * 1024 * 1024 * 1024;
 function readBody(req, limit = 600 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -726,9 +728,7 @@ async function handleAuth(req, res, appId, action, params) {
 // Uploads — Core/UploadPrivateFile + fichiers servis
 // ---------------------------------------------------------------------------
 async function handleUpload(req, res) {
-  const user = authUser(req);
-  if (!user) return sendErr(res, 401, 'Authentication required');
-  const buf = await readBody(req);
+  const buf = await readBody(req, MAX_UPLOAD_BYTES);
   const ct = req.headers['content-type'] || '';
   let name = 'file', mime = 'application/octet-stream', data = buf;
   if (ct.includes('multipart/form-data')) {

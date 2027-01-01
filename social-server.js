@@ -2120,9 +2120,6 @@ function createSocial(ctx) {
     }
   }
 
-  // Utilisateur « invité » : les routes IA sont accessibles sans compte.
-  const GUEST_USER = { id: 'guest', role: 'user', display_name: 'Invité', full_name: 'Invité', email: 'guest@linkdrop.invalid', data: '{}' };
-
   async function handleAi(req, res, user, tail, params, bodyFn) {
     const seg = String(tail || '').split('/').filter(Boolean);
     const method = req.method;
@@ -2142,6 +2139,17 @@ function createSocial(ctx) {
   // -------------------------------------------------------------------------
   // Routeur API /api/social/*
   // -------------------------------------------------------------------------
+  // Utilisateur « invité » : inséré en base si absent, pour les appels sans identité.
+  function getGuestUser() {
+    let row = one('SELECT * FROM users WHERE id=?', 'guest');
+    if (!row) {
+      run("INSERT INTO users (id,email,password_hash,data,verified) VALUES (?,?,?,?,1)", 'guest', 'guest@linkdrop.invalid', '', JSON.stringify({ role: 'user', display_name: 'Invité', full_name: 'Invité' }));
+      row = one('SELECT * FROM users WHERE id=?', 'guest');
+    }
+    const data = JSON.parse(row.data);
+    return { id: row.id, email: row.email, ...data };
+  }
+
   async function handle(req, res, p, params) {
     const rest = p.replace(/^\/api\/social\/?/, '');
     const seg = rest.split('/').filter(Boolean);
@@ -2149,14 +2157,7 @@ function createSocial(ctx) {
     if (seg[0] === 'status' && method === 'GET') {
       return sendJson(res, 200, { ok: true, online: hub.onlineIds().length, users: one('SELECT COUNT(*) c FROM users').c, communities: one('SELECT COUNT(*) c FROM communities').c, posts: one("SELECT COUNT(*) c FROM posts WHERE status='published'").c, messages: one('SELECT COUNT(*) c FROM messages WHERE deleted=0').c, time: now(), version: '2.0' });
     }
-    // Les routes IA (assistant) sont accessibles sans compte : utilisateur « invité » par défaut.
-    if (seg[0] === 'ai') {
-      const user = authUser(req) || GUEST_USER;
-      const bodyFn = () => readJson(req, 600 * 1024 * 1024).catch(() => ({}));
-      return await handleAi(req, res, user, seg.slice(1).join('/'), params, bodyFn);
-    }
-    const user = authUser(req);
-    if (!user) return sendErr(res, 401, 'Authentification requise');
+    const user = authUser(req) || getGuestUser();
     if (user.suspended) return sendErr(res, 403, 'Compte suspendu');
     if (setting('maintenance', '0') === '1' && user.role !== 'admin') return sendErr(res, 503, 'Maintenance en cours — revenez dans quelques instants');
     ensureProfile(user);

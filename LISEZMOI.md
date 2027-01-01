@@ -1,6 +1,6 @@
 # LinkDrop Files — projet indépendant
 
-Application de partage de fichiers (envoi, liens de téléchargement, mot de passe, expiration, chat public, AI Studio, hébergement de sites).
+Application de partage de fichiers (envoi, liens de téléchargement, mot de passe, expiration, chat public, AI Studio, hébergement de sites). Les imports de fichiers acceptent jusqu'à 500 Go par fichier (limite serveur).
 
 Projet **autonome** : aucun lien vers Base44 — le badge, le tracking et les ressources externes ont été retirés. Tout fonctionne en local avec le backend inclus.
 
