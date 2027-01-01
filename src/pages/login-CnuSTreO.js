@@ -1,6 +1,6 @@
 import { t } from "./lock-DswfRq4G.js";
 import { t as n } from "./createLucideIcon-Du4ldW8w.js";
-import { t as r } from "./mail-BVrzeP-h.js";
+
 import { i, r as a, s as o } from "./dist-fQ_55YE0.js";
 import { $ as ee, X as s, et as c, tt as u } from "./index-1Vwntnli.js";
 import { a as d, n as p, t as h } from "./parts-CifN1WBl.js";
