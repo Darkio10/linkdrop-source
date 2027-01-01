@@ -546,3 +546,23 @@
 
   window.LD = { $, $$, icon, api, social, uploadFile, listEntity, createEntity, updateEntity, deleteEntity, loadNotifications, serverFn, FN, esc, fmtBytes, fmtNum, timeAgo, initials, daysAgo, dayKey, toast, renderShell, openModal, sparkline, brandSvg, APP_ID, trackNav, autoTrack, token, logout, loadUser };
 })();
+
+/* Bouton flottant vers le journal de l'agent (temps réel). */
+(function () {
+  if (typeof document === 'undefined') return;
+  function mount() {
+    if (document.getElementById('agent-launch')) return;
+    const b = document.createElement('button');
+    b.id = 'agent-launch';
+    b.type = 'button';
+    b.className = 'act-launcher';
+    b.setAttribute('aria-label', 'Ouvrir le journal de l’agent');
+    const dot = document.createElement('span');
+    dot.className = 'act-launcher-dot';
+    b.appendChild(dot);
+    b.appendChild(document.createTextNode('Agent'));
+    b.addEventListener('click', () => { window.location.href = '/activity'; });
+    document.body.appendChild(b);
+  }
+  if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount);
+})();

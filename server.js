@@ -63,6 +63,14 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   text TEXT,
   at TEXT
 );
+CREATE TABLE IF NOT EXISTS agent_activity (
+  id TEXT PRIMARY KEY,
+  ts TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'ok',
+  meta TEXT
+);
 `);
 
 const q = {
@@ -328,6 +336,16 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 function validEmail(v) {
   const e = String(v || '').trim().toLowerCase();
   return e.length <= 254 && EMAIL_RE.test(e) ? e : null;
+}
+
+function safeJson(v) {
+  try { return v ? JSON.parse(v) : null; } catch { return null; }
+}
+function safeEqual(a, b) {
+  const A = Buffer.from(String(a || ''));
+  const B = Buffer.from(String(b || ''));
+  if (A.length !== B.length) return false;
+  return crypto.timingSafeEqual(A, B);
 }
 
 // fichiers statiques
@@ -1320,6 +1338,53 @@ const server = http.createServer(async (req, res) => {
       return send(res, 404, 'Not found');
     }
 
+    // --- journal des actions de l'agent (public en lecture, jeton en écriture)
+    if (p === '/api/social/activity' && req.method === 'GET') {
+      const limit = Math.max(1, Math.min(500, Number(params.limit) || 100));
+      const rows = db.prepare('SELECT * FROM agent_activity ORDER BY rowid DESC LIMIT ?').all(limit);
+      return sendJson(res, 200, { ok: true, activity: rows.map(r => ({ id: r.id, ts: r.ts, tool: r.tool, summary: r.summary, status: r.status, meta: safeJson(r.meta) })) });
+    }
+    if (p === '/api/social/activity' && req.method === 'POST') {
+      const expected = process.env.ACTIVITY_TOKEN || '';
+      const token = String(req.headers['x-agent-token'] || '');
+      if (!expected || !safeEqual(token, expected)) return sendErr(res, 401, 'Jeton agent requis');
+      const b = await readJson(req, 1024 * 1024);
+      const tool = String(b.tool || '').trim().slice(0, 80);
+      const summary = String(b.summary || '').trim().slice(0, 500);
+      if (!tool || !summary) return sendErr(res, 400, 'tool et summary sont requis');
+      const status = ['ok', 'error', 'warn'].includes(String(b.status)) ? String(b.status) : 'ok';
+      const id = rid();
+      db.prepare('INSERT INTO agent_activity (id, ts, tool, summary, status, meta) VALUES (?,?,?,?,?,?)')
+        .run(id, now(), tool, summary, status, b.meta ? JSON.stringify(b.meta).slice(0, 2000) : null);
+      return sendJson(res, 200, { ok: true, id });
+    }
+    if (p === '/api/social/activity/stream' && req.method === 'GET') {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+        'access-control-allow-origin': '*',
+      });
+      let last = Number(params.since || 0) || 0;
+      const payload = r => ({ id: r.id, ts: r.ts, tool: r.tool, summary: r.summary, status: r.status, meta: safeJson(r.meta) });
+      const write = (event, data) => { try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch { /* ignore */ } };
+      write('snapshot', { activity: db.prepare('SELECT * FROM agent_activity ORDER BY rowid DESC LIMIT 50').all().reverse().map(payload) });
+      const timer = setInterval(() => {
+        if (res.destroyed || res.writableEnded) { clearInterval(timer); return; }
+        try {
+          const rows = db.prepare('SELECT * FROM agent_activity WHERE rowid > ? ORDER BY rowid ASC').all(last);
+          for (const r of rows) { last = Number(r.rowid); write('activity', payload(r)); }
+          res.write(': ping\n\n');
+        } catch (e) {
+          clearInterval(timer);
+          try { res.end(); } catch { /* ignore */ }
+        }
+      }, 1000);
+      req.on('close', () => clearInterval(timer));
+      res.on('error', () => clearInterval(timer));
+      return;
+    }
+
     // --- logs / analytics (stub) --------------------------------------------
     if (p.startsWith('/api/app-logs/') || p.includes('/analytics/track')) {
       return sendJson(res, 200, { ok: true });
@@ -1451,6 +1516,9 @@ const server = http.createServer(async (req, res) => {
     // Social Platform 2.0 — pages custom
     if (p === '/ai' || p === '/ai/' || p === '/assistant' || p === '/assistant/') {
       return serveHtml(res, path.join(CUSTOM_DIR, 'ai.html'));
+    }
+    if (p === '/activity' || p === '/activity/' || p === '/tools' || p === '/tools/') {
+      return serveHtml(res, path.join(CUSTOM_DIR, 'activity.html'));
     }
     if (p === '/chat' || p === '/chat/') return serveHtml(res, path.join(CUSTOM_DIR, 'chat.html'));
     if (/^\/(feed|explore|search|creator|join|calendar)\/?$/.test(p) || p.startsWith('/join/')) return serveHtml(res, path.join(CUSTOM_DIR, 'hub.html'));
