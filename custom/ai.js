@@ -299,6 +299,14 @@
     { icon: 'sparkles', title: 'Rédiger un texte', text: 'Rédige une publication engageante pour présenter LinkDrop et ses communautés.', desc: 'Posts, descriptions, idées de contenu' },
     { icon: 'link', title: 'Comprendre LinkDrop', text: 'Comment fonctionnent les transferts de fichiers et les liens de partage sur LinkDrop ?', desc: 'Transferts, communautés, AI Studio' },
     { icon: 'layers', title: 'Structurer un projet', text: 'Propose-moi un plan étape par étape pour lancer une petite communauté en ligne.', desc: 'Plans, checklists, méthodes' },
+    { icon: 'database', title: 'Bases de données', text: 'Comment LinkDrop stocke et retrouve les fichiers partagés ?', desc: 'Stockage, uploads, téléchargement' },
+    { icon: 'calendar', title: 'Événements', text: 'Propose-moi comment organiser des événements communautaires sur LinkDrop ?', desc: 'Calendrier, RSVP' },
+    { icon: 'message', title: 'Messages', text: 'Comment fonctionnent les salons de discussion en temps réel ?', desc: 'WebSocket, salons' },
+    { icon: 'wand', title: 'IA Studio', text: 'Quelles sont les fonctionnalités de l’IA Studio ?', desc: 'Sites générés, hébergement' },
+    { icon: 'rocket', title: 'Transferts', text: 'Comment créer un transfert de fichiers entre deux membres ?', desc: 'Transferts, liens' },
+    { icon: 'globe', title: 'Communautés', text: 'Comment rejoindre et créer des communautés ?', desc: 'Communautés, rôles' },
+    { icon: 'file', title: 'Fichiers', text: 'Comment partager un fichier sans le déplacer ?', desc: 'Fichiers, partage' },
+    { icon: 'zap', title: 'Performance', text: 'Quels sont les meilleurs réglages pour un site LinkDrop performant ?', desc: 'Performance, cache' },
   ];
 
   const fail = e => toast(e?.message || 'Une erreur est survenue', 'err');
