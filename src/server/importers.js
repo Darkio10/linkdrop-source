@@ -5,7 +5,8 @@ const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
 
 const UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 LinkDrop/1.0';
-const MAX_FILES = 60;
+const MAX_FILES = 200;
+const MAX_IMPORT_BYTES = 1024 * 1024 * 1024 * 1024; // 1 To
 
 /* -------------------------------------------------------------------------
    Utilitaires
@@ -343,6 +344,14 @@ function detectPlatform(url) {
   return null;
 }
 
+function checkImportSize(files) {
+  const total = files.reduce((s, f) => s + (Number(f.size) || 0), 0);
+  if (total > MAX_IMPORT_BYTES) {
+    throw Object.assign(new Error('Import limité à 1 To maximum'), { status: 413 });
+  }
+  return files;
+}
+
 async function resolveFiles(url) {
   const platform = detectPlatform(url);
   if (platform === 'gofile') {
@@ -351,7 +360,7 @@ async function resolveFiles(url) {
     const token = await gofileToken();
     const files = await gofileList(id, token, 0, []);
     if (!files.length) throw new Error('Gofile : aucun fichier trouvé dans ce contenu');
-    return { platform: 'gofile', files };
+    return { platform: 'gofile', files: checkImportSize(files) };
   }
   if (platform === 'mega') {
     const parsed = parseMega(url);
@@ -360,7 +369,7 @@ async function resolveFiles(url) {
     if (parsed.kind === 'folder') files = await resolveMegaFolder(parsed.id, parsed.key);
     else files = await resolveMegaFile(parsed.id, parsed.key);
     if (!files.length) throw new Error('MEGA : aucun fichier trouvé');
-    return { platform: 'mega', files };
+    return { platform: 'mega', files: checkImportSize(files) };
   }
   return null;
 }

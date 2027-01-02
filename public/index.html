@@ -57,7 +57,7 @@
       <div class="hero-bg"></div>
       <div class="container hero-inner">
         <div class="hero-content">
-          <span class="badge">Jusqu'à 100 Go par fichier · Gratuit</span>
+          <span class="badge">Jusqu'à 1 To · Envoi rapide & import 1 To · Gratuit</span>
           <h1>Envoyez des fichiers.<br/><span class="brand-accent">Partagez un lien.</span></h1>
           <p class="hero-lead">Importez un transfert depuis SwissTransfer, MediaFire, Pixeldrain, WeTransfer, TransferNow, Wormhole ou BiteBlob. Verrouillez avec un mot de passe, une date d'expiration et une limite de téléchargement. Aucun compte requis pour télécharger.</p>
           <div class="hero-actions">
@@ -104,8 +104,8 @@
                   <input type="password" id="up-password" placeholder="••••••"/>
                 </label>
                 <label class="field">
-                  <span class="field-label">Expiration (jours)</span>
-                  <input type="number" id="up-expire" value="7" min="1" max="365"/>
+                  <span class="field-label">Expire le (date et heure)</span>
+                  <input type="datetime-local" id="up-expire-at"/>
                 </label>
                 <label class="field">
                   <span class="field-label">Limite de téléchargements</span>
@@ -127,6 +127,10 @@
               <label class="field">
                 <span class="field-label">Lien du transfert à importer (Gofile, MEGA, etc.)</span>
                 <input type="url" id="up-url" placeholder="https://gofile.io/d/… ou https://mega.nz/file/…"/>
+              </label>
+              <label class="field">
+                <span class="field-label">Expire le (date et heure)</span>
+                <input type="datetime-local" id="up-import-expire-at"/>
               </label>
             </div>
             <button class="btn btn-primary" id="btn-import">Importer ce transfert</button>
@@ -165,7 +169,7 @@
           <div class="feature-card">
             <div class="feature-icon">📦</div>
             <h3>Gros fichiers, un seul lien</h3>
-            <p>Jusqu'à 100 Go par fichier, tout type accepté. Stocké proprement, chaque téléchargement est servi par LinkDrop.</p>
+            <p>Jusqu'à 1 To par import, tout type accepté. Stocké proprement, chaque téléchargement est servi par LinkDrop.</p>
           </div>
           <div class="feature-card">
             <div class="feature-icon">🔗</div>

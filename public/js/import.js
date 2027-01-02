@@ -10,6 +10,21 @@ const btnImport = $('#btn-import');
 const result = $('#import-result');
 const resultUrl = $('#result-url');
 const resultOpen = $('#result-open');
+const expireAt = $('#import-expire-at');
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+function setDefaultExpiry(input, days = 7) {
+  if (!input) return;
+  const d = new Date(Date.now() + days * 86400000);
+  input.value = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+function expiryIso(input) {
+  const v = input && input.value;
+  if (!v) return '';
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+}
+setDefaultExpiry(expireAt);
 
 const HOSTS = [
   [/gofile\.io/i, 'Gofile'],
@@ -57,7 +72,7 @@ btnImport.addEventListener('click', async () => {
   btnImport.disabled = true;
   btnImport.classList.add('btn--loading');
   try {
-    const data = await api('/api/import', { method: 'POST', body: { url } });
+    const data = await api('/api/import', { method: 'POST', body: { url, expiresAt: expiryIso(expireAt) || undefined } });
     const link = data.url || `/t/${data.code}`;
     resultUrl.value = location.origin + link;
     resultOpen.href = link;

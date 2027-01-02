@@ -11,7 +11,7 @@ const API_BASE = ''; // même origine
 const state = {
   files: [],           // {file, preview, size}
   password: '',
-  expireDays: '7',
+  expireAt: '',
   downloadLimit: '0',
   importUrl: '',
   loading: false,
@@ -32,7 +32,8 @@ const btnCreate = $('#btn-create');
 const btnClear = $('#btn-clear');
 const btnImport = $('#btn-import');
 const upPassword = $('#up-password');
-const upExpire = $('#up-expire');
+const upExpireAt = $('#up-expire-at');
+const upImportExpireAt = $('#up-import-expire-at');
 const upLimit = $('#up-limit');
 const upUrl = $('#up-url');
 const progressBox = $('#upload-progress');
@@ -147,10 +148,26 @@ btnClear.addEventListener('click', () => {
 });
 
 /* ---------- Form fields ---------- */
-[upPassword, upExpire, upLimit, upUrl].forEach(el => {
+function pad2(n) { return String(n).padStart(2, '0'); }
+function setDefaultExpiry(input, days = 7) {
+  if (!input) return;
+  const d = new Date(Date.now() + days * 86400000);
+  input.value = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+function expiryIso(input) {
+  const v = input && input.value;
+  if (!v) return '';
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+}
+setDefaultExpiry(upExpireAt);
+setDefaultExpiry(upImportExpireAt);
+
+[upPassword, upExpireAt, upLimit, upUrl, upImportExpireAt].forEach(el => {
+  if (!el) return;
   el.addEventListener('input', () => {
     state.password = upPassword.value;
-    state.expireDays = upExpire.value;
+    state.expireAt = expiryIso(upExpireAt);
     state.downloadLimit = upLimit.value;
     state.importUrl = upUrl.value;
     updateCreateState();
@@ -168,6 +185,87 @@ function updateCreateState() {
 }
 
 /* ---------- Upload ---------- */
+const CHUNKED_THRESHOLD = 16 * 1024 * 1024; // 16 Mo → upload par morceaux parallèle
+const CHUNK_CONCURRENCY = 6;
+
+async function uploadChunked(files, opts) {
+  const { password, expiresAt, downloadLimit, onProgress } = opts;
+  const totalBytes = files.reduce((s, f) => s + f.size, 0);
+  const tokens = [];
+  let baseDone = 0;
+  let lastT = performance.now();
+  let lastBytes = 0;
+  let speed = 0;
+  const report = (extra) => {
+    const loaded = baseDone + (extra || 0);
+    const nowT = performance.now();
+    const dt = (nowT - lastT) / 1000;
+    if (dt >= 0.2) {
+      const inst = (loaded - lastBytes) / dt;
+      speed = speed ? speed * 0.6 + inst * 0.4 : inst;
+      lastT = nowT;
+      lastBytes = loaded;
+    }
+    if (onProgress) onProgress({ loaded, total: totalBytes, speed });
+  };
+  for (const file of files) {
+    const initRes = await fetch(`${API_BASE}/api/upload/chunked/init`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: file.name, size: file.size, mime: file.type || 'application/octet-stream' }),
+    });
+    const init = await initRes.json().catch(() => ({}));
+    if (!initRes.ok || init.ok === false) throw new Error(init.error || `Échec d'initialisation (HTTP ${initRes.status})`);
+    const { uploadId, chunkSize } = init;
+    const totalChunks = Math.ceil(file.size / chunkSize);
+    let nextIndex = 0;
+    let fileDone = 0;
+    const worker = async () => {
+      for (;;) {
+        const idx = nextIndex++;
+        if (idx >= totalChunks) return;
+        const start = idx * chunkSize;
+        const end = Math.min(file.size, start + chunkSize);
+        const blob = file.slice(start, end);
+        let lastErr = null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try {
+            const r = await fetch(`${API_BASE}/api/upload/chunked/chunk?uploadId=${encodeURIComponent(uploadId)}&index=${idx}`, {
+              method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: blob,
+            });
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok || j.ok === false) throw new Error(j.error || `HTTP ${r.status}`);
+            fileDone += (end - start);
+            report(fileDone);
+            lastErr = null;
+            break;
+          } catch (e) {
+            lastErr = e;
+            await new Promise(res => setTimeout(res, 350 * (attempt + 1)));
+          }
+        }
+        if (lastErr) throw lastErr;
+      }
+    };
+    const workerCount = Math.max(1, Math.min(CHUNK_CONCURRENCY, totalChunks || 1));
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    const compRes = await fetch(`${API_BASE}/api/upload/chunked/complete`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uploadId }),
+    });
+    const comp = await compRes.json().catch(() => ({}));
+    if (!compRes.ok || comp.ok === false) throw new Error(comp.error || `Échec de finalisation (HTTP ${compRes.status})`);
+    tokens.push(comp.file);
+    baseDone += file.size;
+    report(0);
+  }
+  const createRes = await fetch(`${API_BASE}/api/transfer/create`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ files: tokens.map(t => ({ id: t.id })), password, expiresAt, downloadLimit }),
+  });
+  const created = await createRes.json().catch(() => ({}));
+  if (!createRes.ok || created.ok === false) throw new Error(created.error || `Échec de création (HTTP ${createRes.status})`);
+  return created;
+}
+
 async function createTransfer() {
   if (state.loading) return;
   const active = tabs.find(t => t.classList.contains('active'));
@@ -178,54 +276,81 @@ async function createTransfer() {
     return;
   }
 
+  const files = state.files.map(i => i.file);
+  if (!files.length) return;
+  const totalSize = files.reduce((s, f) => s + f.size, 0);
+  const expiresAt = expiryIso(upExpireAt);
+  if (expiresAt && new Date(expiresAt).getTime() <= Date.now() + 1000) {
+    toast('La date d’expiration doit être dans le futur', 'error');
+    return;
+  }
+
   state.loading = true;
   btnCreate.classList.add('btn--loading');
   progressBox.hidden = false;
   btnCreate.disabled = true;
+  progressFill.style.width = '0%';
+  progressText.textContent = 'Préparation…';
+  const useChunked = totalSize >= CHUNKED_THRESHOLD || files.some(f => f.size >= CHUNKED_THRESHOLD);
 
-  const formData = new FormData();
-  for (const item of state.files) formData.append('files', item.file, item.file.name);
-  formData.append('password', state.password);
-  formData.append('expireDays', state.expireDays || '7');
-  formData.append('downloadLimit', state.downloadLimit || '0');
-
-  let xhr;
   try {
-    const res = await new Promise((resolve, reject) => {
-      xhr = new XMLHttpRequest();
-      xhr.upload.addEventListener('progress', (e) => {
-        if (e.lengthComputable) {
-          const pct = Math.round((e.loaded / e.total) * 100);
+    if (useChunked) {
+      const data = await uploadChunked(files, {
+        password: state.password,
+        expiresAt,
+        downloadLimit: state.downloadLimit,
+        onProgress: ({ loaded, total, speed }) => {
+          const pct = total ? Math.round((loaded / total) * 100) : 0;
           progressFill.style.width = `${pct}%`;
-          progressText.textContent = `Envoi… ${pct}%`;
-        }
+          const sp = speed ? ` · ${formatBytes(speed)}/s` : '';
+          progressText.textContent = `Envoi rapide… ${pct}% (${formatBytes(loaded)} / ${formatBytes(total)})${sp}`;
+        },
       });
-      xhr.addEventListener('load', () => {
-        let data;
-        try { data = JSON.parse(xhr.responseText); } catch { data = { ok: false, error: 'Réponse invalide' }; }
-        resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, data });
+      progressFill.style.width = '100%';
+      progressText.textContent = 'Terminé';
+      showResult(data);
+      toast('Transfert créé avec succès');
+    } else {
+      const formData = new FormData();
+      for (const file of files) formData.append('files', file, file.name);
+      formData.append('password', state.password);
+      formData.append('expiresAt', expiresAt || '');
+      formData.append('downloadLimit', state.downloadLimit || '0');
+      const res = await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.upload.addEventListener('progress', (e) => {
+          if (e.lengthComputable) {
+            const pct = Math.round((e.loaded / e.total) * 100);
+            progressFill.style.width = `${pct}%`;
+            progressText.textContent = `Envoi… ${pct}%`;
+          }
+        });
+        xhr.addEventListener('load', () => {
+          let data;
+          try { data = JSON.parse(xhr.responseText); } catch { data = { ok: false, error: 'Réponse invalide' }; }
+          resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, data });
+        });
+        xhr.addEventListener('error', () => reject(new Error('Erreur réseau')));
+        xhr.addEventListener('abort', () => reject(new Error('Annulé')));
+        xhr.open('POST', `${API_BASE}/api/upload`);
+        xhr.send(formData);
       });
-      xhr.addEventListener('error', () => reject(new Error('Erreur réseau')));
-      xhr.addEventListener('abort', () => reject(new Error('Annulé')));
-      xhr.open('POST', `${API_BASE}/api/upload`);
-      xhr.send(formData);
-    });
-
-    if (!res.ok) {
-      throw new Error(res.data.error || `Échec (HTTP ${res.status})`);
+      if (!res.ok) throw new Error(res.data.error || `Échec (HTTP ${res.status})`);
+      showResult(res.data);
+      toast('Transfert créé avec succès');
     }
-
-    showResult(res.data);
-    toast('Transfert créé avec succès');
   } catch (err) {
     toast(err.message || 'Erreur lors de l\'envoi', 'error');
+    progressText.textContent = err.message || 'Erreur lors de l’envoi';
     console.error(err);
   } finally {
     state.loading = false;
     btnCreate.classList.remove('btn--loading');
     btnCreate.disabled = false;
-    progressFill.style.width = '0%';
-    progressText.textContent = 'Préparation…';
+    setTimeout(() => {
+      progressFill.style.width = '0%';
+      progressText.textContent = 'Préparation…';
+    }, 900);
   }
 }
 
@@ -245,7 +370,7 @@ async function doImport() {
     const res = await fetch(`${API_BASE}/api/import`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: state.importUrl }),
+      body: JSON.stringify({ url: state.importUrl, expiresAt: expiryIso(upImportExpireAt) || undefined }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) {
@@ -273,7 +398,7 @@ function showResult(data) {
   const url = data.url || data.link || data.shortUrl || data.id;
   const size = data.totalSize ? formatBytes(data.totalSize) : '—';
   const files = data.fileCount !== undefined ? `${data.fileCount} fichier(s)` : '—';
-  const expire = data.expiresAt ? new Date(data.expiresAt).toLocaleDateString('fr-FR') : '—';
+  const expire = data.expiresAt ? new Date(data.expiresAt).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '—';
   resultUrl.value = url;
   $('#result-size').textContent = size;
   $('#result-files').textContent = files;

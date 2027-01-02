@@ -39,13 +39,17 @@
   <main class="page-shell active">
     <div class="container">
       <h1 class="page-title">Importer un transfert</h1>
-      <p class="hero-lead">Collez un lien Gofile (gofile.io/d/…), MEGA (mega.nz / mega.mz) ou SwissTransfer, MediaFire, Pixeldrain, WeTransfer, TransferNow, Wormhole, BiteBlob.</p>
+      <p class="hero-lead">Collez un lien Gofile (gofile.io/d/…), MEGA (mega.nz / mega.mz) ou SwissTransfer, MediaFire, Pixeldrain, WeTransfer, TransferNow, Wormhole, BiteBlob. Import jusqu’à 1 To.</p>
 
       <div class="upload-card">
         <div class="form-row">
           <label class="field">
             <span class="field-label">Lien du transfert</span>
             <input type="url" id="import-url" placeholder="https://gofile.io/d/… ou https://mega.nz/file/…"/>
+          </label>
+          <label class="field">
+            <span class="field-label">Expire le (date et heure)</span>
+            <input type="datetime-local" id="import-expire-at"/>
           </label>
         </div>
         <div class="upload-actions">

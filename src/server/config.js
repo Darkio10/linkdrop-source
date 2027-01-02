@@ -26,7 +26,7 @@ function loadConfig({ env = process.env, argv = process.argv, root = process.cwd
     dataDir,
     dbPath,
     uploadDir: path.join(dataDir, 'uploads'),
-    maxUploadBytes: 500 * 1024 * 1024 * 1024, // 500 Go par fichier
+    maxUploadBytes: 1024 * 1024 * 1024 * 1024, // 1 To par import/fichier
     maxJsonBytes: 4 * 1024 * 1024,
     maxBodyBytes: 600 * 1024 * 1024,
     appId: '6b358c86fd23ee4b3e3d1fcc',

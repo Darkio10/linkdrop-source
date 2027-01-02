@@ -6,6 +6,8 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { Transform } = require('stream');
+const { pipeline: streamPipeline } = require('stream/promises');
 const { DatabaseSync } = require('node:sqlite');
 const { generateSiteHtml, applyAiEdit, deriveSiteTitle } = require('./ai-engine');
 const { createSocial } = require('./social-server');
@@ -294,7 +296,7 @@ function sendErr(res, status, message, extra = {}) {
   sendJson(res, status, { message, detail: message, ...extra });
 }
 // Taille maximale d'un fichier importé : 500 Go (le dépôt local ne peut pas contenir de fichier plus gros).
-const MAX_UPLOAD_BYTES = 500 * 1024 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024 * 1024; // 1 To
 function readBody(req, limit = 600 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -356,6 +358,43 @@ function parseMultipart(buf, boundary) {
     start = next;
   }
   return parts;
+}
+
+// ---------------------------------------------------------------------------
+// Upload par morceaux (gros fichiers en parallèle) + expiration configurable
+// ---------------------------------------------------------------------------
+const CHUNK_SIZE = 8 * 1024 * 1024; // 8 Mo par morceau
+const uploadSessions = new Map();
+const completedUploads = new Map();
+
+function cleanupUploadSessions() {
+  const nowMs = Date.now();
+  for (const [k, sess] of uploadSessions) {
+    if (nowMs - sess.createdAt > 60 * 60 * 1000) {
+      try { if (fs.existsSync(sess.path)) fs.unlinkSync(sess.path); } catch { /* ignore */ }
+      uploadSessions.delete(k);
+    }
+  }
+  for (const [k, u] of completedUploads) {
+    if (nowMs - u.createdAt > 60 * 60 * 1000) completedUploads.delete(k);
+  }
+}
+try { setInterval(cleanupUploadSessions, 10 * 60 * 1000).unref(); } catch { /* ignore */ }
+
+// Retourne { iso } ou { error }. Accepte une date ISO (choisie par l'utilisateur)
+// ou un nombre de jours (repli).
+function resolveExpiry(expiresAtRaw, expireDaysRaw, defaultDays = 7) {
+  const nowMs = Date.now();
+  if (expiresAtRaw !== undefined && expiresAtRaw !== null && String(expiresAtRaw).trim() !== '') {
+    const t = new Date(String(expiresAtRaw)).getTime();
+    if (!Number.isFinite(t)) return { error: 'Date d’expiration invalide' };
+    if (t <= nowMs + 30 * 1000) return { error: 'La date d’expiration doit être dans le futur' };
+    if (t > nowMs + 10 * 365 * 86400 * 1000) return { error: 'Date d’expiration trop lointaine (10 ans maximum)' };
+    return { iso: new Date(t).toISOString() };
+  }
+  const days = Number(expireDaysRaw);
+  const d = Number.isFinite(days) && days > 0 ? Math.min(days, 3650) : defaultDays;
+  return { iso: new Date(nowMs + d * 86400000).toISOString() };
 }
 
 // --- limitation de débit simple en mémoire (Render : 1 instance) ------------
@@ -1421,9 +1460,12 @@ const server = http.createServer(async (req, res) => {
       const files = parts.filter(p => p.name === 'files' && p.filename);
       const password = (parts.find(p => p.name === 'password')?.value || '').trim();
       const expireDays = Number(parts.find(p => p.name === 'expireDays')?.value || '7') || 7;
+      const expiresAtRaw = parts.find(p => p.name === 'expiresAt')?.value || '';
       const downloadLimit = Number(parts.find(p => p.name === 'downloadLimit')?.value || '0') || 0;
 
       if (!files.length) return sendJson(res, 400, { ok: false, error: 'Aucun fichier' });
+      const exp = resolveExpiry(expiresAtRaw, expireDays, 7);
+      if (exp.error) return sendJson(res, 400, { ok: false, error: exp.error });
 
       const user = authUser(req);
       const saved = [];
@@ -1440,7 +1482,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       const totalSize = saved.reduce((s, f) => s + f.size, 0);
-      const expiresAt = new Date(Date.now() + expireDays * 86400 * 1000).toISOString();
+      const expiresAt = exp.iso;
       const t = entPut('Transfer', {
         code: code(10), title: saved[0]?.name || 'Transfert', description: '',
         visibility: 'private', password: password || null, has_password: !!password,
@@ -1462,13 +1504,121 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // --- upload par morceaux (gros fichiers, en parallèle) --------------------
+    if (p === '/api/upload/chunked/init' && req.method === 'POST') {
+      const b = await readJson(req, config.maxJsonBytes);
+      const name = String(b.name || '').slice(0, 255);
+      const size = Number(b.size);
+      const mime = String(b.mime || 'application/octet-stream').slice(0, 120);
+      if (!name) return sendJson(res, 400, { ok: false, error: 'Nom de fichier requis' });
+      if (!Number.isFinite(size) || size < 0) return sendJson(res, 400, { ok: false, error: 'Taille invalide' });
+      if (size > MAX_UPLOAD_BYTES) return sendJson(res, 413, { ok: false, error: 'Fichier trop volumineux (1 To maximum)' });
+      const uploadId = rid(16);
+      const fileId = rid();
+      const safeName = name.replace(/[^\w.\-]+/g, '_').slice(-80) || 'fichier';
+      const fp = path.join(UPLOAD_DIR, fileId + '_' + safeName);
+      fs.writeFileSync(fp, Buffer.alloc(0));
+      uploadSessions.set(uploadId, { uploadId, id: fileId, path: fp, name, size, mime, chunks: new Map(), createdAt: Date.now() });
+      return sendJson(res, 200, { ok: true, uploadId, chunkSize: CHUNK_SIZE });
+    }
+
+    if (p === '/api/upload/chunked/chunk' && req.method === 'POST') {
+      const sess = uploadSessions.get(String(params.uploadId || ''));
+      if (!sess) return sendJson(res, 404, { ok: false, error: 'Session d’upload introuvable ou expirée' });
+      const index = Number(params.index);
+      if (!Number.isInteger(index) || index < 0) return sendJson(res, 400, { ok: false, error: 'Index de morceau invalide' });
+      const offset = index * CHUNK_SIZE;
+      if (offset > sess.size) return sendJson(res, 400, { ok: false, error: 'Morceau hors limites' });
+      const expectedMax = Math.max(0, Math.min(CHUNK_SIZE, sess.size - offset));
+      if (sess.size > 0 && expectedMax <= 0) return sendJson(res, 400, { ok: false, error: 'Morceau hors limites' });
+      const ws = fs.createWriteStream(sess.path, { flags: 'r+', start: offset });
+      let received = 0;
+      const counter = new Transform({
+        transform(chunk, enc, cb) {
+          received += chunk.length;
+          if (received > expectedMax) return cb(Object.assign(new Error('Morceau trop volumineux'), { status: 413 }));
+          cb(null, chunk);
+        },
+      });
+      try {
+        await streamPipeline(req, counter, ws);
+      } catch (e) {
+        try { ws.destroy(); } catch { /* ignore */ }
+        return sendJson(res, e.status || 400, { ok: false, error: e.message || 'Échec du morceau' });
+      }
+      sess.chunks.set(index, received);
+      return sendJson(res, 200, { ok: true, index, bytes: received });
+    }
+
+    if (p === '/api/upload/chunked/complete' && req.method === 'POST') {
+      const b = await readJson(req, config.maxJsonBytes);
+      const sess = uploadSessions.get(String(b.uploadId || ''));
+      if (!sess) return sendJson(res, 404, { ok: false, error: 'Session d’upload introuvable ou expirée' });
+      let total = 0;
+      for (const bytes of sess.chunks.values()) total += bytes;
+      if (total !== sess.size) return sendJson(res, 400, { ok: false, error: `Upload incomplet (${total}/${sess.size} octets)` });
+      q.putUpload.run(sess.id, sess.path, sess.name, sess.size, sess.mime);
+      completedUploads.set(sess.id, { id: sess.id, name: sess.name, size: sess.size, mime: sess.mime, createdAt: Date.now() });
+      uploadSessions.delete(sess.uploadId);
+      return sendJson(res, 200, { ok: true, file: { id: sess.id, name: sess.name, size: sess.size, mime: sess.mime, file_uri: 'local://' + sess.id } });
+    }
+
+    if (p === '/api/upload/chunked/abort' && req.method === 'POST') {
+      const b = await readJson(req, config.maxJsonBytes);
+      const sess = uploadSessions.get(String(b.uploadId || ''));
+      if (sess) {
+        try { if (fs.existsSync(sess.path)) fs.unlinkSync(sess.path); } catch { /* ignore */ }
+        uploadSessions.delete(sess.uploadId);
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (p === '/api/transfer/create' && req.method === 'POST') {
+      const b = await readJson(req, config.maxJsonBytes);
+      const list = Array.isArray(b.files) ? b.files : [];
+      if (!list.length) return sendJson(res, 400, { ok: false, error: 'Aucun fichier' });
+      const files = [];
+      for (const f of list) {
+        const u = completedUploads.get(String(f.id || ''));
+        if (!u) return sendJson(res, 400, { ok: false, error: 'Fichier téléversé introuvable ou expiré' });
+        files.push(u);
+      }
+      const totalSize = files.reduce((s, f) => s + f.size, 0);
+      if (totalSize > MAX_UPLOAD_BYTES) return sendJson(res, 413, { ok: false, error: 'Contenu trop volumineux (1 To maximum)' });
+      const exp = resolveExpiry(b.expiresAt, b.expireDays, 7);
+      if (exp.error) return sendJson(res, 400, { ok: false, error: exp.error });
+      const password = String(b.password || '').trim();
+      const downloadLimit = Math.max(0, Number(b.downloadLimit) || 0);
+      const user = authUser(req);
+      const t = entPut('Transfer', {
+        code: code(10), title: files[0]?.name || 'Transfert', description: '',
+        visibility: 'private', password: password || null, has_password: !!password,
+        expires_at: exp.iso, download_limit: downloadLimit,
+        file_count: files.length, total_size: totalSize,
+        download_count: 0, view_count: 0, status: 'active', source_platform: null,
+        owner_id: user?.id || null, owner_name: user?.display_name || user?.full_name || user?.email || 'Invité',
+        created_by_id: user?.id || null,
+      });
+      files.forEach((f, i) => {
+        entPut('SharedFile', {
+          transfer_id: t.id, owner_id: user?.id || null, name: f.name, size: f.size,
+          mime: f.mime, file_uri: 'local://' + f.id, category: fileCategory(f.name, f.mime),
+          position: i, download_count: 0, storage: 'local', created_by_id: user?.id || null,
+        });
+        completedUploads.delete(f.id);
+      });
+      return sendJson(res, 200, { ok: true, url: `/t/${t.code}`, id: t.id, code: t.code, link: `/t/${t.code}`, totalSize, fileCount: files.length, expiresAt: exp.iso });
+    }
+
     // --- import de transfert externe (nouveau frontend) -----------------------
     if (p === '/api/import' && req.method === 'POST') {
       const body = await readJson(req, config.maxJsonBytes);
       const url = String(body.url || '').trim();
       if (!url || !/^https?:\/\//i.test(url)) return sendJson(res, 400, { ok: false, error: 'URL invalide' });
       const user = authUser(req);
-      const expiresAt = new Date(Date.now() + 7 * 86400 * 1000).toISOString();
+      const expImp = resolveExpiry(body.expiresAt, body.expireDays, 7);
+      if (expImp.error) return sendJson(res, 400, { ok: false, error: expImp.error });
+      const expiresAt = expImp.iso;
 
       // --- Gofile / MEGA : récupération réelle des fichiers -------------------
       const detected = importers.detectPlatform(url);
@@ -1481,6 +1631,10 @@ const server = http.createServer(async (req, res) => {
         }
         const files = resolved.files || [];
         if (!files.length) return sendJson(res, 502, { ok: false, error: 'Aucun fichier à importer' });
+        const importTotal = files.reduce((s, f) => s + (Number(f.size) || 0), 0);
+        if (importTotal > MAX_UPLOAD_BYTES) {
+          return sendJson(res, 413, { ok: false, error: 'Import limité à 1 To maximum' });
+        }
 
         const saved = [];
         let firstError = '';
