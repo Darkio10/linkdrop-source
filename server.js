@@ -1700,7 +1700,8 @@ const server = http.createServer(async (req, res) => {
       const fp = path.resolve(PUBLIC, '.' + p);
       const allowed = p === '/favicon.ico' ? fp === path.join(PUBLIC, 'favicon.ico') : fp.startsWith(PUBLIC + path.sep);
       if (!allowed) return send(res, 403, 'Forbidden');
-      return serveFile(res, fp);
+      const noCache = !p.startsWith('/assets/') && p !== '/favicon.ico';
+      return serveFile(res, fp, noCache ? { 'cache-control': 'no-cache' } : {});
     }
 
     // --- MFA / code email supprimés : renvoi vers la connexion ----------------
