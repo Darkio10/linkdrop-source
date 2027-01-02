@@ -1,9 +1,8 @@
 'use strict';
-import { initNav, serverFn, toast, formatBytes, formatDate, $ } from './common.js';
+import { initNav, api, toast, formatBytes, formatDate, $ } from './common.js';
 
 initNav();
 
-const GET_BY_CODE = '819540823b4bf88756edfb2ec12022c2c27de3bd89ca7b9f5beb8c1f21d8e505';
 const root = $('#transfer-root');
 const code = decodeURIComponent((location.pathname.split('/')[2] || '').split('?')[0]);
 let password = '';
@@ -35,7 +34,8 @@ async function load(pwd = '') {
   if (!code) { root.innerHTML = '<h1 class="page-title">Transfert introuvable</h1>'; return; }
   root.innerHTML = '<p class="dz-hint">Chargement du transfert…</p>';
   try {
-    const res = await serverFn(GET_BY_CODE, { code, password: pwd || undefined });
+    const qs = pwd ? '?p=' + encodeURIComponent(pwd) : '';
+    const res = await api('/api/transfer/' + encodeURIComponent(code) + qs);
     if (res.status === 'ok') {
       password = pwd;
       const t = res.transfer;

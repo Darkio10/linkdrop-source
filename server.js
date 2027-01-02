@@ -1380,6 +1380,27 @@ const server = http.createServer(async (req, res) => {
       return fs.createReadStream(up.path).pipe(res);
     }
 
+    // --- API transferts (nouveau frontend) -----------------------------------
+    if (p.startsWith('/api/transfer/') && req.method === 'GET') {
+      const codeParam = decodeURIComponent(p.slice('/api/transfer/'.length).split('/')[0] || '');
+      const t = findTransferByCode(codeParam);
+      const pwd = params.p || params.password || null;
+      const status = checkTransferAccess(t, pwd);
+      if (status === 'ok') {
+        entPut('Transfer', { ...t, view_count: (t.view_count || 0) + 1 });
+        return sendJson(res, 200, { status, transfer: transferDto(t), files: transferFiles(t.id) });
+      }
+      return sendJson(res, 200, { status, transfer: t ? transferDto(t) : null, files: [] });
+    }
+
+    // --- API sites publiés (nouveau frontend) --------------------------------
+    if (p.startsWith('/api/site/') && req.method === 'GET') {
+      const siteId = decodeURIComponent(p.slice('/api/site/'.length).split('/')[0] || '');
+      const pub = entGet('AiSite', siteId);
+      if (!pub || !pub.published) return sendJson(res, 404, { ok: false, site: null });
+      return sendJson(res, 200, { ok: true, site: { id: pub.id, title: pub.title || 'LinkDrop site', html: pub.html || '' } });
+    }
+
     // --- média généré --------------------------------------------------------
     if (p.startsWith('/api/media/') && req.method === 'GET') {
       const id = path.basename(p);
