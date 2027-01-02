@@ -32,8 +32,8 @@ const btnCreate = $('#btn-create');
 const btnClear = $('#btn-clear');
 const btnImport = $('#btn-import');
 const upPassword = $('#up-password');
-const upExpireAt = $('#up-expire-at');
-const upImportExpireAt = $('#up-import-expire-at');
+const upExpirePreset = $('#up-expire-preset');
+const upImportExpirePreset = $('#up-import-expire-preset');
 const upLimit = $('#up-limit');
 const upUrl = $('#up-url');
 const progressBox = $('#upload-progress');
@@ -148,26 +148,20 @@ btnClear.addEventListener('click', () => {
 });
 
 /* ---------- Form fields ---------- */
-function pad2(n) { return String(n).padStart(2, '0'); }
-function setDefaultExpiry(input, days = 7) {
-  if (!input) return;
-  const d = new Date(Date.now() + days * 86400000);
-  input.value = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+function expiryFromPreset(sel) {
+  const v = sel && sel.value;
+  if (!v) return new Date(Date.now() + 30 * 86400000).toISOString();
+  if (v === 'never') return 'never';
+  const days = Number(v);
+  if (!Number.isFinite(days) || days <= 0) return 'never';
+  return new Date(Date.now() + days * 86400000).toISOString();
 }
-function expiryIso(input) {
-  const v = input && input.value;
-  if (!v) return '';
-  const d = new Date(v);
-  return Number.isNaN(d.getTime()) ? '' : d.toISOString();
-}
-setDefaultExpiry(upExpireAt);
-setDefaultExpiry(upImportExpireAt);
 
-[upPassword, upExpireAt, upLimit, upUrl, upImportExpireAt].forEach(el => {
+[upPassword, upExpirePreset, upLimit, upUrl, upImportExpirePreset].forEach(el => {
   if (!el) return;
   el.addEventListener('input', () => {
     state.password = upPassword.value;
-    state.expireAt = expiryIso(upExpireAt);
+    state.expireAt = expiryFromPreset(upExpirePreset);
     state.downloadLimit = upLimit.value;
     state.importUrl = upUrl.value;
     updateCreateState();
@@ -279,11 +273,7 @@ async function createTransfer() {
   const files = state.files.map(i => i.file);
   if (!files.length) return;
   const totalSize = files.reduce((s, f) => s + f.size, 0);
-  const expiresAt = expiryIso(upExpireAt);
-  if (expiresAt && new Date(expiresAt).getTime() <= Date.now() + 1000) {
-    toast('La date d’expiration doit être dans le futur', 'error');
-    return;
-  }
+  const expiresAt = expiryFromPreset(upExpirePreset);
 
   state.loading = true;
   btnCreate.classList.add('btn--loading');
@@ -370,7 +360,7 @@ async function doImport() {
     const res = await fetch(`${API_BASE}/api/import`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: state.importUrl, expiresAt: expiryIso(upImportExpireAt) || undefined }),
+      body: JSON.stringify({ url: state.importUrl, expiresAt: expiryFromPreset(upImportExpirePreset) }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) {
@@ -398,7 +388,7 @@ function showResult(data) {
   const url = data.url || data.link || data.shortUrl || data.id;
   const size = data.totalSize ? formatBytes(data.totalSize) : '—';
   const files = data.fileCount !== undefined ? `${data.fileCount} fichier(s)` : '—';
-  const expire = data.expiresAt ? new Date(data.expiresAt).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '—';
+  const expire = data.expiresAt ? new Date(data.expiresAt).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : 'Jamais';
   resultUrl.value = url;
   $('#result-size').textContent = size;
   $('#result-files').textContent = files;

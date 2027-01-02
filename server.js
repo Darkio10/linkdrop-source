@@ -6,7 +6,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { Transform } = require('stream');
+const { Transform, Readable } = require('stream');
 const { pipeline: streamPipeline } = require('stream/promises');
 const { DatabaseSync } = require('node:sqlite');
 const { generateSiteHtml, applyAiEdit, deriveSiteTitle } = require('./ai-engine');
@@ -383,16 +383,20 @@ try { setInterval(cleanupUploadSessions, 10 * 60 * 1000).unref(); } catch { /* i
 
 // Retourne { iso } ou { error }. Accepte une date ISO (choisie par l'utilisateur)
 // ou un nombre de jours (repli).
-function resolveExpiry(expiresAtRaw, expireDaysRaw, defaultDays = 7) {
+function resolveExpiry(expiresAtRaw, expireDaysRaw, defaultDays = 30) {
   const nowMs = Date.now();
-  if (expiresAtRaw !== undefined && expiresAtRaw !== null && String(expiresAtRaw).trim() !== '') {
-    const t = new Date(String(expiresAtRaw)).getTime();
+  const raw = expiresAtRaw === undefined || expiresAtRaw === null ? '' : String(expiresAtRaw).trim();
+  if (raw) {
+    // « never » / « jamais » : le lien n'expire jamais (expires_at = null).
+    if (/^(never|jamais|none|null|0)$/i.test(raw)) return { iso: null };
+    const t = new Date(raw).getTime();
     if (!Number.isFinite(t)) return { error: 'Date d’expiration invalide' };
     if (t <= nowMs + 30 * 1000) return { error: 'La date d’expiration doit être dans le futur' };
     if (t > nowMs + 10 * 365 * 86400 * 1000) return { error: 'Date d’expiration trop lointaine (10 ans maximum)' };
     return { iso: new Date(t).toISOString() };
   }
   const days = Number(expireDaysRaw);
+  if (Number.isFinite(days) && days <= 0) return { iso: null };
   const d = Number.isFinite(days) && days > 0 ? Math.min(days, 3650) : defaultDays;
   return { iso: new Date(nowMs + d * 86400000).toISOString() };
 }
@@ -1402,8 +1406,36 @@ const server = http.createServer(async (req, res) => {
       const f = entAll('SharedFile').find(x => x.id === params.file && x.transfer_id === t.id);
       if (!f) return send(res, 404, 'File not found');
       if (f.storage === 'external' || !f.file_uri) {
-        if (f.external_url) { res.writeHead(302, { location: f.external_url }); return res.end(); }
-        return send(res, 404, 'File not stored locally');
+        if (!f.external_url) return send(res, 404, 'File not stored locally');
+        // Téléchargement proxifié : le fichier est servi par LinkDrop, sans
+        // redirection visible vers le site source.
+        try {
+          const upstream = await fetch(f.external_url, {
+            headers: { 'user-agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0 Safari/537.36', accept: '*/*' },
+            redirect: 'follow',
+          });
+          if (!upstream.ok || !upstream.body) return send(res, 502, 'Source externe indisponible');
+          const ctype = upstream.headers.get('content-type') || 'application/octet-stream';
+          // Lien de page (HTML) et non fichier direct : repli sur la page source.
+          if (/text\/html/i.test(ctype) && !/\.html?$/i.test(String(f.name || ''))) {
+            res.writeHead(302, { location: f.external_url });
+            return res.end();
+          }
+          recordDownload(t, f, req);
+          const headers = {
+            'content-type': ctype,
+            'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(f.name || 'fichier')}`,
+            'x-content-type-options': 'nosniff',
+            'cache-control': 'no-store',
+          };
+          const cl = upstream.headers.get('content-length');
+          if (cl) headers['content-length'] = cl;
+          res.writeHead(200, headers);
+          Readable.fromWeb(upstream.body).pipe(res);
+          return;
+        } catch (e) {
+          return send(res, 502, 'Téléchargement source impossible');
+        }
       }
       const up = q.getUpload.get(String(f.file_uri).replace('local://', ''));
       if (!up || !fs.existsSync(up.path)) return send(res, 404, 'File missing on disk');
@@ -1464,7 +1496,7 @@ const server = http.createServer(async (req, res) => {
       const downloadLimit = Number(parts.find(p => p.name === 'downloadLimit')?.value || '0') || 0;
 
       if (!files.length) return sendJson(res, 400, { ok: false, error: 'Aucun fichier' });
-      const exp = resolveExpiry(expiresAtRaw, expireDays, 7);
+      const exp = resolveExpiry(expiresAtRaw, expireDays, 30);
       if (exp.error) return sendJson(res, 400, { ok: false, error: exp.error });
 
       const user = authUser(req);
@@ -1585,7 +1617,7 @@ const server = http.createServer(async (req, res) => {
       }
       const totalSize = files.reduce((s, f) => s + f.size, 0);
       if (totalSize > MAX_UPLOAD_BYTES) return sendJson(res, 413, { ok: false, error: 'Contenu trop volumineux (1 To maximum)' });
-      const exp = resolveExpiry(b.expiresAt, b.expireDays, 7);
+      const exp = resolveExpiry(b.expiresAt, b.expireDays, 30);
       if (exp.error) return sendJson(res, 400, { ok: false, error: exp.error });
       const password = String(b.password || '').trim();
       const downloadLimit = Math.max(0, Number(b.downloadLimit) || 0);
@@ -1616,7 +1648,7 @@ const server = http.createServer(async (req, res) => {
       const url = String(body.url || '').trim();
       if (!url || !/^https?:\/\//i.test(url)) return sendJson(res, 400, { ok: false, error: 'URL invalide' });
       const user = authUser(req);
-      const expImp = resolveExpiry(body.expiresAt, body.expireDays, 7);
+      const expImp = resolveExpiry(body.expiresAt, body.expireDays, 30);
       if (expImp.error) return sendJson(res, 400, { ok: false, error: expImp.error });
       const expiresAt = expImp.iso;
 

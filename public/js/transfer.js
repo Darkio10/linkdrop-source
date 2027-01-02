@@ -47,7 +47,7 @@ async function load(pwd = '') {
           <div class="result-meta" style="justify-content:flex-start;margin:1rem 0">
             <span class="meta-pill">${files.length} fichier(s)</span>
             <span class="meta-pill">${formatBytes(t.total_size || 0)}</span>
-            <span class="meta-pill">Expire : ${formatDate(t.expires_at)}</span>
+            <span class="meta-pill">Expire : ${t.expires_at ? formatDate(t.expires_at) : 'Jamais'}</span>
             <span class="meta-pill">${t.download_count || 0} téléchargement(s)</span>
           </div>
           <div class="step-list" style="grid-template-columns:1fr">

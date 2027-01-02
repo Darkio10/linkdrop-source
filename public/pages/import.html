@@ -48,8 +48,14 @@
             <input type="url" id="import-url" placeholder="https://gofile.io/d/… ou https://mega.nz/file/…"/>
           </label>
           <label class="field">
-            <span class="field-label">Expire le (date et heure)</span>
-            <input type="datetime-local" id="import-expire-at"/>
+            <span class="field-label">Expiration du lien</span>
+            <select id="import-expire-preset">
+                  <option value="30" selected>30 jours</option>
+                  <option value="60">60 jours</option>
+                  <option value="150">150 jours</option>
+                  <option value="365">365 jours (1 an)</option>
+                  <option value="never">Jamais (sans expiration)</option>
+                </select>
           </label>
         </div>
         <div class="upload-actions">
