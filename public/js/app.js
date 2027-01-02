@@ -25,7 +25,7 @@ const navToggle = $('#nav-toggle');
 const navMenu = $('.nav-links');
 const fileInput = $('#file-input');
 const dropzone = $('#dropzone');
-const dzBrowse = $('#dz-browse');
+const dzBrowse = $('#dz-browse') || $('.dz-browse');
 const tabs = $$('.upload-tabs .tab');
 const tabPanels = $$('.tab-panel');
 const btnCreate = $('#btn-create');
@@ -83,7 +83,7 @@ tabs.forEach(tab => {
 });
 
 /* ---------- Dropzone ---------- */
-dzBrowse.addEventListener('click', () => fileInput.click());
+if (dzBrowse) dzBrowse.addEventListener('click', (e) => { e.stopPropagation(); fileInput.click(); });
 
 dropzone.addEventListener('click', (e) => {
   if (e.target.closest('.dz-browse')) return;
@@ -128,7 +128,7 @@ function renderDropzone() {
     dropzone.querySelector('.dz-title').textContent = 'Déposez vos fichiers ici';
     dropzone.querySelector('.dz-hint').textContent = 'N\'importe quel type : photos, vidéo, archives, documents.';
     dropzone.querySelector('.dz-icon').innerHTML = '<svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>';
-    dzBrowse.hidden = false;
+    if (dzBrowse) dzBrowse.hidden = false;
     return;
   }
   dropzone.querySelector('.dz-title').textContent = `${state.files.length} fichier(s) sélectionné(s)`;
@@ -136,7 +136,7 @@ function renderDropzone() {
   const mb = (total / 1024 / 1024).toFixed(2);
   dropzone.querySelector('.dz-hint').textContent = `${mb} Mo au total · Cliquez pour modifier`;
   dropzone.querySelector('.dz-icon').innerHTML = `<svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#34D399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
-  dzBrowse.hidden = true;
+  if (dzBrowse) dzBrowse.hidden = true;
 }
 
 btnClear.addEventListener('click', () => {
@@ -164,6 +164,7 @@ function updateCreateState() {
   const isImport = active && active.textContent.trim().includes('URL');
   const ready = isImport ? validUrl : hasFiles;
   btnCreate.disabled = !ready || state.loading;
+  if (btnImport) btnImport.disabled = !validUrl || state.loading;
 }
 
 /* ---------- Upload ---------- */
@@ -229,29 +230,41 @@ async function createTransfer() {
 }
 
 async function doImport() {
+  const urlInput = $('#up-url');
+  if (urlInput) state.importUrl = urlInput.value.trim();
+  if (!state.importUrl) { toast('Collez un lien à importer', 'error'); return; }
+  const label = btnImport ? btnImport.textContent : '';
   state.loading = true;
   btnCreate.classList.add('btn--loading');
   btnCreate.disabled = true;
+  if (btnImport) { btnImport.disabled = true; btnImport.classList.add('btn--loading'); btnImport.textContent = 'Import en cours…'; }
+  progressBox.hidden = false;
+  progressFill.style.width = '35%';
+  progressText.textContent = 'Import en cours — récupération des fichiers…';
   try {
     const res = await fetch(`${API_BASE}/api/import`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: state.importUrl }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || `Échec de l'import (HTTP ${res.status})`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error || `Échec de l'import (HTTP ${res.status})`);
     }
-    const data = await res.json();
+    progressFill.style.width = '100%';
+    progressText.textContent = 'Import terminé';
     showResult(data);
-    toast('Transfert importé');
+    toast(`Transfert importé (${data.fileCount || 1} fichier(s))`);
   } catch (err) {
     toast(err.message || 'Erreur lors de l\'import', 'error');
+    progressText.textContent = err.message || 'Erreur lors de l’import';
     console.error(err);
   } finally {
     state.loading = false;
     btnCreate.classList.remove('btn--loading');
     btnCreate.disabled = false;
+    if (btnImport) { btnImport.classList.remove('btn--loading'); btnImport.textContent = label || 'Importer ce transfert'; }
+    setTimeout(() => { progressBox.hidden = true; progressFill.style.width = '0%'; }, 900);
     updateCreateState();
   }
 }
@@ -270,6 +283,7 @@ function showResult(data) {
 }
 
 btnCreate.addEventListener('click', createTransfer);
+if (btnImport) btnImport.addEventListener('click', doImport);
 
 btnCopy.addEventListener('click', async () => {
   try {

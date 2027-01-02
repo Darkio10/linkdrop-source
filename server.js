@@ -11,6 +11,7 @@ const { generateSiteHtml, applyAiEdit, deriveSiteTitle } = require('./ai-engine'
 const { createSocial } = require('./social-server');
 const ai = require('./ai-service');
 const { loadConfig } = require('./src/server/config');
+const importers = require('./src/server/importers');
 
 const PORT = Number(process.argv[2] || process.env.PORT || 8080);
 const config = loadConfig();
@@ -1445,6 +1446,64 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req, config.maxJsonBytes);
       const url = String(body.url || '').trim();
       if (!url || !/^https?:\/\//i.test(url)) return sendJson(res, 400, { ok: false, error: 'URL invalide' });
+      const user = authUser(req);
+      const expiresAt = new Date(Date.now() + 7 * 86400 * 1000).toISOString();
+
+      // --- Gofile / MEGA : récupération réelle des fichiers -------------------
+      const detected = importers.detectPlatform(url);
+      if (detected) {
+        let resolved;
+        try {
+          resolved = await importers.resolveFiles(url);
+        } catch (e) {
+          return sendJson(res, 502, { ok: false, error: e.message || 'Import impossible' });
+        }
+        const files = resolved.files || [];
+        if (!files.length) return sendJson(res, 502, { ok: false, error: 'Aucun fichier à importer' });
+
+        const saved = [];
+        let firstError = '';
+        for (const f of files) {
+          const safeName = String(f.name || 'fichier').replace(/[^\w.\-]+/g, '_').slice(-80) || 'fichier';
+          const upId = rid();
+          const fp = path.join(UPLOAD_DIR, upId + '_' + safeName);
+          try {
+            const size = await importers.downloadFile(f, fp);
+            const mime = f.mime || importers.guessMime(f.name);
+            q.putUpload.run(upId, fp, f.name, size, mime);
+            saved.push({ id: upId, name: f.name, size, mime });
+          } catch (e) {
+            if (!firstError) firstError = e.message || 'Téléchargement échoué';
+            try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch { /* ignore */ }
+          }
+        }
+        if (!saved.length) {
+          return sendJson(res, 502, { ok: false, error: firstError || 'Import impossible' });
+        }
+        const totalSize = saved.reduce((s, f) => s + (Number(f.size) || 0), 0);
+        const title = String(files[0].name || 'Import').slice(0, 120);
+        const t = entPut('Transfer', {
+          code: code(10), title, description: `Importé depuis ${resolved.platform === 'mega' ? 'MEGA' : 'Gofile'}`,
+          visibility: 'private', password: null, has_password: false,
+          expires_at: expiresAt, download_limit: 0,
+          file_count: saved.length, total_size: totalSize, download_count: 0, view_count: 0,
+          status: 'active', source_platform: resolved.platform, source_url: url,
+          owner_id: user?.id || null, owner_name: user?.display_name || user?.full_name || user?.email || 'Invité',
+          created_by_id: user?.id || null,
+        });
+        saved.forEach((f, i) => entPut('SharedFile', {
+          transfer_id: t.id, owner_id: user?.id || null, name: f.name, size: f.size,
+          mime: f.mime, file_uri: `local://${f.id}`, category: fileCategory(f.name, f.mime),
+          position: i, download_count: 0, storage: 'local', created_by_id: user?.id || null,
+        }));
+        return sendJson(res, 200, {
+          ok: true, url: `/t/${t.code}`, id: t.id, code: t.code, link: `/t/${t.code}`,
+          totalSize, fileCount: saved.length, expiresAt, platform: resolved.platform,
+          failed: files.length - saved.length, title,
+        });
+      }
+
+      // --- Autres services : enregistrement du lien externe --------------------
       const hosts = [
         [/swisstransfer\.com/i, 'swisstransfer'], [/mediafire\.com/i, 'mediafire'],
         [/pixeldrain\.com/i, 'pixeldrain'], [/wetransfer\.com|we\.tl/i, 'wetransfer'],
@@ -1453,8 +1512,6 @@ const server = http.createServer(async (req, res) => {
       ];
       const platform = hosts.find(([re]) => re.test(url))?.[1] || 'external';
       const title = decodeURIComponent(url.split('/').filter(Boolean).pop() || 'Imported transfer').slice(0, 120);
-      const user = authUser(req);
-      const expiresAt = new Date(Date.now() + 7 * 86400 * 1000).toISOString();
       const t = entPut('Transfer', {
         code: code(10), title, description: `Imported from ${url}`,
         visibility: 'private', password: null, has_password: false,

@@ -72,6 +72,8 @@
             <span class="chip">TransferNow</span>
             <span class="chip">Wormhole</span>
             <span class="chip">BiteBlob</span>
+            <span class="chip">Gofile</span>
+            <span class="chip">MEGA</span>
           </div>
         </div>
       </div>
@@ -92,7 +94,7 @@
               </div>
               <p class="dz-title">Déposez vos fichiers ici</p>
               <p class="dz-hint">N'importe quel type : photos, vidéo, archives, documents.</p>
-              <button class="btn btn-primary dz-browse">Choisir des fichiers</button>
+              <button class="btn btn-primary dz-browse" id="dz-browse">Choisir des fichiers</button>
               <input type="file" id="file-input" multiple hidden/>
             </div>
             <div class="upload-meta" id="upload-meta" hidden>
@@ -123,8 +125,8 @@
           <div class="tab-panel" hidden>
             <div class="form-row">
               <label class="field">
-                <span class="field-label">Lien du transfert à importer</span>
-                <input type="url" id="up-url" placeholder="https://..."/>
+                <span class="field-label">Lien du transfert à importer (Gofile, MEGA, etc.)</span>
+                <input type="url" id="up-url" placeholder="https://gofile.io/d/… ou https://mega.nz/file/…"/>
               </label>
             </div>
             <button class="btn btn-primary" id="btn-import">Importer ce transfert</button>

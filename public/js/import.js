@@ -12,6 +12,8 @@ const resultUrl = $('#result-url');
 const resultOpen = $('#result-open');
 
 const HOSTS = [
+  [/gofile\.io/i, 'Gofile'],
+  [/mega\.(?:nz|io|co\.nz|mz)/i, 'MEGA'],
   [/swisstransfer\.com/i, 'SwissTransfer'],
   [/mediafire\.com/i, 'MediaFire'],
   [/pixeldrain\.com/i, 'Pixeldrain'],
@@ -33,8 +35,12 @@ function update() {
   btnImport.disabled = !valid;
   msg.textContent = '';
   if (!valid) return;
-  if (host) msg.textContent = `Lien reconnu : ${host[1]}. Vous pouvez l'importer.`;
-  else msg.textContent = 'Service non reconnu — le lien sera enregistré comme transfert externe.';
+  if (host) {
+    const live = ['Gofile', 'MEGA'].includes(host[1]);
+    msg.textContent = live
+      ? `Lien ${host[1]} reconnu — les fichiers seront téléchargés et hébergés dans votre transfert.`
+      : `Lien reconnu : ${host[1]}. Vous pouvez l'importer.`;
+  } else msg.textContent = 'Service non reconnu — le lien sera enregistré comme transfert externe.';
 }
 
 input.addEventListener('input', update);
