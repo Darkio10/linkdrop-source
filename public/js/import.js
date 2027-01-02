@@ -61,6 +61,7 @@ btnImport.addEventListener('click', async () => {
     const link = data.url || `/t/${data.code}`;
     resultUrl.value = location.origin + link;
     resultOpen.href = link;
+    if (data.warning) { msg.textContent = data.warning; }
     result.hidden = false;
     result.scrollIntoView({ behavior: 'smooth', block: 'center' });
     toast('Transfert importé');

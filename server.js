@@ -1499,6 +1499,32 @@ const server = http.createServer(async (req, res) => {
           }
         }
         if (!saved.length) {
+          // Repli MEGA : si MEGA refuse le téléchargement serveur (HTTP 509, quota),
+          // on crée quand même le transfert avec le lien MEGA d'origine à ouvrir.
+          if (resolved.platform === 'mega' && /509|quota/i.test(firstError)) {
+            const t = entPut('Transfer', {
+              code: code(10), title: String(files[0].name || 'Import MEGA').slice(0, 120),
+              description: 'Lien MEGA — téléchargement direct limité par MEGA (HTTP 509). Ouvrez le lien original pour télécharger.',
+              visibility: 'private', password: null, has_password: false,
+              expires_at: expiresAt, download_limit: 0,
+              file_count: files.length, total_size: files.reduce((s, f) => s + (Number(f.size) || 0), 0),
+              download_count: 0, view_count: 0, status: 'active',
+              source_platform: 'mega', source_url: url,
+              owner_id: user?.id || null, owner_name: user?.display_name || user?.full_name || user?.email || 'Invité',
+              created_by_id: user?.id || null,
+            });
+            files.forEach((f, i) => entPut('SharedFile', {
+              transfer_id: t.id, owner_id: user?.id || null, name: f.name || 'fichier', size: Number(f.size) || 0,
+              mime: f.mime || importers.guessMime(f.name), external_url: url, storage: 'external',
+              category: 'other', position: i, download_count: 0, created_by_id: user?.id || null,
+            }));
+            return sendJson(res, 200, {
+              ok: true, url: `/t/${t.code}`, id: t.id, code: t.code, link: `/t/${t.code}`,
+              totalSize: files.reduce((s, f) => s + (Number(f.size) || 0), 0), fileCount: files.length, expiresAt,
+              platform: 'mega', fallback: true,
+              warning: 'MEGA limite le téléchargement depuis nos serveurs (HTTP 509). Le transfert pointe vers votre lien MEGA : ouvrez-le pour télécharger le fichier.',
+            });
+          }
           return sendJson(res, 502, { ok: false, error: firstError || 'Import impossible' });
         }
         const totalSize = saved.reduce((s, f) => s + (Number(f.size) || 0), 0);

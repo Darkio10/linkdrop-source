@@ -236,7 +236,8 @@ async function resolveMegaFile(id, keyBuf) {
   } catch { /* nom par défaut */ }
   return [{
     name, size: Number(r.s) || 0, mime: guessMime(name),
-    source: 'mega', url: r.g, mega: { key: key16, nonce },
+    source: 'mega', url: r.g,
+    mega: { key: key16, nonce, handle: id, kind: 'file', rawKey: keyBuf },
   }];
 }
 
@@ -289,8 +290,41 @@ async function resolveMegaFolder(folderId, shareKeyBuf) {
 }
 
 async function downloadMega(file, dest) {
-  const res = await fetch(file.url, { headers: { 'user-agent': UA }, redirect: 'follow' });
-  if (!res.ok || !res.body) throw new Error('MEGA : téléchargement échoué (HTTP ' + res.status + ')');
+  let res = null;
+  let lastStatus = 0;
+  // MEGA renvoie parfois HTTP 509 (quota/bande passante) ou 5xx de façon transitoire :
+  // on retente quelques fois avec un court délai avant d'abandonner.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await new Promise(r => setTimeout(r, 400 * attempt));
+    try {
+      res = await fetch(file.url, { headers: { 'user-agent': UA, referer: 'https://mega.nz/', accept: '*/*' }, redirect: 'follow' });
+    } catch (e) {
+      lastStatus = 0;
+      res = null;
+      continue;
+    }
+    lastStatus = res.status;
+    if (res.ok && res.body) break;
+    if (res.status === 509) {
+      // Erreur de quota MEGA : nouvelle tentative avec une URL de téléchargement fraîche si possible.
+      try {
+        if (file.mega && file.mega.handle && file.mega.kind === 'file') {
+          const fresh = await resolveMegaFile(file.mega.handle, file.mega.rawKey || Buffer.concat([file.mega.key, file.mega.nonce || Buffer.alloc(8, 0), Buffer.alloc(8, 0)]));
+          if (fresh[0] && fresh[0].url) file.url = fresh[0].url;
+        }
+      } catch { /* on garde l'ancienne URL */ }
+      continue;
+    }
+    if (res.status < 500) break;
+  }
+  if (!res || !res.ok || !res.body) {
+    const err = new Error('MEGA : téléchargement échoué (HTTP ' + (lastStatus || 'réseau') + ')');
+    if (lastStatus === 509) {
+      err.code = 'MEGA_QUOTA';
+      err.message = 'MEGA : quota de téléchargement dépassé (HTTP 509)';
+    }
+    throw err;
+  }
   const key16 = file.mega.key;
   const nonce = file.mega.nonce && file.mega.nonce.length === 8 ? file.mega.nonce : Buffer.alloc(8, 0);
   const iv = Buffer.concat([nonce, Buffer.alloc(8, 0)]);

@@ -254,7 +254,7 @@ async function doImport() {
     progressFill.style.width = '100%';
     progressText.textContent = 'Import terminé';
     showResult(data);
-    toast(`Transfert importé (${data.fileCount || 1} fichier(s))`);
+    toast(data.warning || `Transfert importé (${data.fileCount || 1} fichier(s))`);
   } catch (err) {
     toast(err.message || 'Erreur lors de l\'import', 'error');
     progressText.textContent = err.message || 'Erreur lors de l’import';
