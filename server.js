@@ -1584,9 +1584,9 @@ const server = http.createServer(async (req, res) => {
     if (p === '/studio' || p === '/studio/' || /^\/studio\/[^/]+\/?$/.test(p)) {
       return serveHtml(res, path.join(PUBLIC, 'pages/studio.html'));
     }
-    // Pages sociales / modération (shell commun custom/social.js)
+    // Pages sociales / modération (nouveau frontend)
     if (/^\/(community|collections|notifications|moderation)\/?$/.test(p) || /^\/u\/[^/]+\/?$/.test(p)) {
-      return serveHtml(res, path.join(CUSTOM_DIR, 'social.html'));
+      return serveHtml(res, path.join(PUBLIC, 'pages/social.html'));
     }
     // Social Platform 2.0 — pages custom
     if (p === '/ai' || p === '/ai/' || p === '/assistant' || p === '/assistant/') {
@@ -1596,9 +1596,9 @@ const server = http.createServer(async (req, res) => {
       return serveHtml(res, path.join(PUBLIC, 'pages/activity.html'));
     }
     if (p === '/chat' || p === '/chat/') return serveHtml(res, path.join(PUBLIC, 'pages/chat.html'));
-    if (/^\/(feed|explore|search|creator|join|calendar)\/?$/.test(p) || p.startsWith('/join/')) return serveHtml(res, path.join(CUSTOM_DIR, 'hub.html'));
-    if (/^\/(settings|help|status|leaderboard)\/?$/.test(p)) return serveHtml(res, path.join(CUSTOM_DIR, 'account.html'));
-    if (p === '/admin' || p === '/admin/') return serveHtml(res, path.join(CUSTOM_DIR, 'admin.html'));
+    if (/^\/(feed|explore|search|creator|join|calendar)\/?$/.test(p) || p.startsWith('/join/')) return serveHtml(res, path.join(PUBLIC, 'pages/hub.html'));
+    if (/^\/(settings|help|status|leaderboard)\/?$/.test(p)) return serveHtml(res, path.join(PUBLIC, 'pages/account.html'));
+    if (p === '/admin' || p === '/admin/') return serveHtml(res, path.join(PUBLIC, 'pages/admin.html'));
 
     // --- assets statiques (public/) -------------------------------------------
     if (p.startsWith('/assets/') || p.startsWith('/static/') || p.startsWith('/styles/') || p.startsWith('/js/') || p.startsWith('/img/') || p === '/favicon.ico') {
