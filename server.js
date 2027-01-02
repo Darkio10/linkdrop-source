@@ -99,6 +99,19 @@ const now = () => new Date().toISOString();
 const rid = (n = 24) => crypto.randomBytes(n / 2).toString('hex');
 const code = (n = 10) => crypto.randomBytes(n).toString('base64url').slice(0, n);
 
+// Garantit qu'il existe un administrateur : si aucun compte n'a le rôle admin,
+// le plus ancien compte réel (hors utilisateur invité) est promu.
+try {
+  const rows = db.prepare("SELECT id, data FROM users WHERE id != 'guest' ORDER BY rowid ASC").all();
+  const hasAdmin = rows.some(r => { try { return JSON.parse(r.data).role === 'admin'; } catch { return false; } });
+  if (!hasAdmin && rows.length) {
+    const first = rows[0];
+    const data = JSON.parse(first.data);
+    data.role = 'admin';
+    db.prepare('UPDATE users SET data=? WHERE id=?').run(JSON.stringify(data), first.id);
+  }
+} catch { /* ignore */ }
+
 // configuration par défaut (copie des valeurs observées sur le site public)
 if (!entAll('PlatformConfig').length) {
   q.putEnt.run('PlatformConfig', 'default', JSON.stringify({
@@ -732,8 +745,10 @@ async function handleAuth(req, res, appId, action, params) {
       if (social.setting('registration_open', '1') === '0') return sendErr(res, 403, 'Les inscriptions sont temporairement fermées');
       if (q.userByEmail.get(email)) return sendErr(res, 409, 'An account already exists for this email');
       const id = rid();
-      // Le premier compte créé devient administrateur (panneau admin + modération).
-      const role = q.countUsers.get().n === 0 ? 'admin' : 'user';
+      // Le premier compte réel (hors invité) devient administrateur s'il n'existe
+      // encore aucun admin (panneau admin + modération).
+      const hasAdmin = q.allUsers.all().some(r => { try { return JSON.parse(r.data).role === 'admin'; } catch { return false; } });
+      const role = hasAdmin ? 'user' : 'admin';
       const data = { full_name: fullName, display_name: fullName || email.split('@')[0], role };
       q.putUser.run(id, email, hashPassword(password), JSON.stringify(data), 1);
       // Inscription par mot de passe : compte actif immédiatement, session ouverte.
