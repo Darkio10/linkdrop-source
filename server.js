@@ -10,8 +10,10 @@ const { DatabaseSync } = require('node:sqlite');
 const { generateSiteHtml, applyAiEdit, deriveSiteTitle } = require('./ai-engine');
 const { createSocial } = require('./social-server');
 const ai = require('./ai-service');
+const { loadConfig } = require('./src/server/config');
 
 const PORT = Number(process.argv[2] || process.env.PORT || 8080);
+const config = loadConfig();
 const APP_ID = '6b358c86fd23ee4b3e3d1fcc';
 const ROOT = __dirname;
 const PUBLIC = fs.existsSync(path.join(ROOT, 'public')) ? path.join(ROOT, 'public') : ROOT;
@@ -307,6 +309,39 @@ async function readJson(req, limit = 4 * 1024 * 1024) {
   const b = await readBody(req, limit);
   if (!b.length) return {};
   try { return JSON.parse(b.toString('utf8')); } catch { return {}; }
+}
+
+// Parser multipart/form-data minimal (sans dépendance externe).
+function parseMultipart(buf, boundary) {
+  const parts = [];
+  const delim = Buffer.from('--' + boundary);
+  let start = buf.indexOf(delim);
+  if (start === -1) return parts;
+  while (start !== -1) {
+    start += delim.length;
+    if (buf[start] === 0x2d && buf[start + 1] === 0x2d) break; // -- final
+    if (buf[start] === 0x0d && buf[start + 1] === 0x0a) start += 2;
+    const headerEnd = buf.indexOf('\r\n\r\n', start);
+    if (headerEnd === -1) break;
+    const headers = buf.slice(start, headerEnd).toString('utf8');
+    const next = buf.indexOf(delim, headerEnd + 4);
+    const end = next === -1 ? buf.length : next;
+    let dataEnd = end;
+    if (dataEnd >= 2 && buf[dataEnd - 2] === 0x0d && buf[dataEnd - 1] === 0x0a) dataEnd -= 2;
+    const data = buf.slice(headerEnd + 4, dataEnd);
+    const nameMatch = /name="([^"]*)"/.exec(headers);
+    const fnMatch = /filename="([^"]*)"/.exec(headers);
+    const typeMatch = /content-type:\s*([^\r\n;]+)/i.exec(headers);
+    parts.push({
+      name: nameMatch ? nameMatch[1] : '',
+      filename: fnMatch ? fnMatch[1] : null,
+      mime: typeMatch ? typeMatch[1].trim() : 'application/octet-stream',
+      data,
+      value: fnMatch ? undefined : data.toString('utf8'),
+    });
+    start = next;
+  }
+  return parts;
 }
 
 // --- limitation de débit simple en mémoire (Render : 1 instance) ------------
@@ -1338,6 +1373,93 @@ const server = http.createServer(async (req, res) => {
       return send(res, 404, 'Not found');
     }
 
+    // --- upload de fichiers (nouveau frontend) --------------------------------
+    if (p === '/api/upload' && req.method === 'POST') {
+      const b = await readBody(req, config.maxUploadBytes);
+      const ct = String(req.headers['content-type'] || '');
+      const m = /boundary=([^\s;]+)/.exec(ct);
+      if (!m) return sendJson(res, 400, { ok: false, error: 'content-type multipart attendu' });
+      const boundary = m[1];
+      const parts = parseMultipart(b, boundary);
+      const files = parts.filter(p => p.name === 'files' && p.filename);
+      const password = (parts.find(p => p.name === 'password')?.value || '').trim();
+      const expireDays = Number(parts.find(p => p.name === 'expireDays')?.value || '7') || 7;
+      const downloadLimit = Number(parts.find(p => p.name === 'downloadLimit')?.value || '0') || 0;
+
+      if (!files.length) return sendJson(res, 400, { ok: false, error: 'Aucun fichier' });
+
+      const user = authUser(req);
+      const saved = [];
+      for (const part of files) {
+        const id = rid();
+        const safeName = String(part.filename || 'fichier').replace(/[^\w.\-]+/g, '_').slice(-80);
+        const fp = path.join(UPLOAD_DIR, id + '_' + safeName);
+        fs.writeFileSync(fp, part.data);
+        q.putUpload.run(id, fp, part.filename, part.data.length, part.mime || 'application/octet-stream');
+        saved.push({
+          id, name: part.filename, size: part.data.length,
+          mime: part.mime || 'application/octet-stream', file_uri: `local://${id}`,
+        });
+      }
+
+      const totalSize = saved.reduce((s, f) => s + f.size, 0);
+      const expiresAt = new Date(Date.now() + expireDays * 86400 * 1000).toISOString();
+      const t = entPut('Transfer', {
+        code: code(10), title: saved[0]?.name || 'Transfert', description: '',
+        visibility: 'private', password: password || null, has_password: !!password,
+        expires_at: expiresAt, download_limit: downloadLimit,
+        file_count: saved.length, total_size: totalSize,
+        download_count: 0, view_count: 0, status: 'active', source_platform: null,
+        owner_id: user?.id || null, owner_name: user?.display_name || user?.full_name || user?.email || 'Invité',
+        created_by_id: user?.id || null,
+      });
+      saved.forEach((f, i) => entPut('SharedFile', {
+        transfer_id: t.id, owner_id: user?.id || null, name: f.name, size: f.size,
+        mime: f.mime, file_uri: f.file_uri, category: fileCategory(f.name, f.mime),
+        position: i, download_count: 0, storage: 'local', created_by_id: user?.id || null,
+      }));
+
+      return sendJson(res, 200, {
+        ok: true, url: `/t/${t.code}`, id: t.id, code: t.code, link: `/t/${t.code}`,
+        totalSize, fileCount: saved.length, expiresAt,
+      });
+    }
+
+    // --- import de transfert externe (nouveau frontend) -----------------------
+    if (p === '/api/import' && req.method === 'POST') {
+      const body = await readJson(req, config.maxJsonBytes);
+      const url = String(body.url || '').trim();
+      if (!url || !/^https?:\/\//i.test(url)) return sendJson(res, 400, { ok: false, error: 'URL invalide' });
+      const hosts = [
+        [/swisstransfer\.com/i, 'swisstransfer'], [/mediafire\.com/i, 'mediafire'],
+        [/pixeldrain\.com/i, 'pixeldrain'], [/wetransfer\.com|we\.tl/i, 'wetransfer'],
+        [/transfernow\.net/i, 'transfernow'], [/wormhole\.app/i, 'wormhole'],
+        [/biteblob\.com|biteblob/i, 'biteblob'],
+      ];
+      const platform = hosts.find(([re]) => re.test(url))?.[1] || 'external';
+      const title = decodeURIComponent(url.split('/').filter(Boolean).pop() || 'Imported transfer').slice(0, 120);
+      const user = authUser(req);
+      const expiresAt = new Date(Date.now() + 7 * 86400 * 1000).toISOString();
+      const t = entPut('Transfer', {
+        code: code(10), title, description: `Imported from ${url}`,
+        visibility: 'private', password: null, has_password: false,
+        expires_at: expiresAt, download_limit: 0,
+        file_count: 1, total_size: 0, download_count: 0, view_count: 0,
+        status: 'active', source_platform: platform, source_url: url,
+        owner_id: user?.id || null, owner_name: user?.display_name || user?.full_name || user?.email || 'Invité',
+        created_by_id: user?.id || null,
+      });
+      entPut('SharedFile', {
+        transfer_id: t.id, owner_id: user?.id || null, name: title, size: 0,
+        mime: 'application/octet-stream', external_url: url, storage: 'external',
+        category: 'other', position: 0, download_count: 0, created_by_id: user?.id || null,
+      });
+      return sendJson(res, 200, {
+        ok: true, url: `/t/${t.code}`, id: t.id, code: t.code, link: `/t/${t.code}`,
+        totalSize: 0, fileCount: 1, expiresAt, platform,
+      });
+    }
+
     // --- logs / analytics (stub) --------------------------------------------
     if (p.startsWith('/api/app-logs/') || p.includes('/analytics/track')) {
       return sendJson(res, 200, { ok: true });
@@ -1457,10 +1579,10 @@ const server = http.createServer(async (req, res) => {
 
     // --- nouvelles pages custom (remplacent la coquille React) ---------------
     if (p === '/dashboard' || p === '/dashboard/') {
-      return serveHtml(res, path.join(CUSTOM_DIR, 'dashboard.html'));
+      return serveHtml(res, path.join(PUBLIC, 'pages/dashboard.html'));
     }
     if (p === '/studio' || p === '/studio/' || /^\/studio\/[^/]+\/?$/.test(p)) {
-      return serveHtml(res, path.join(CUSTOM_DIR, 'studio.html'));
+      return serveHtml(res, path.join(PUBLIC, 'pages/studio.html'));
     }
     // Pages sociales / modération (shell commun custom/social.js)
     if (/^\/(community|collections|notifications|moderation)\/?$/.test(p) || /^\/u\/[^/]+\/?$/.test(p)) {
@@ -1468,22 +1590,22 @@ const server = http.createServer(async (req, res) => {
     }
     // Social Platform 2.0 — pages custom
     if (p === '/ai' || p === '/ai/' || p === '/assistant' || p === '/assistant/') {
-      return serveHtml(res, path.join(CUSTOM_DIR, 'ai.html'));
+      return serveHtml(res, path.join(PUBLIC, 'pages/studio.html'));
     }
     if (p === '/activity' || p === '/activity/' || p === '/tools' || p === '/tools/') {
-      return serveHtml(res, path.join(CUSTOM_DIR, 'activity.html'));
+      return serveHtml(res, path.join(PUBLIC, 'pages/activity.html'));
     }
-    if (p === '/chat' || p === '/chat/') return serveHtml(res, path.join(CUSTOM_DIR, 'chat.html'));
+    if (p === '/chat' || p === '/chat/') return serveHtml(res, path.join(PUBLIC, 'pages/chat.html'));
     if (/^\/(feed|explore|search|creator|join|calendar)\/?$/.test(p) || p.startsWith('/join/')) return serveHtml(res, path.join(CUSTOM_DIR, 'hub.html'));
     if (/^\/(settings|help|status|leaderboard)\/?$/.test(p)) return serveHtml(res, path.join(CUSTOM_DIR, 'account.html'));
     if (p === '/admin' || p === '/admin/') return serveHtml(res, path.join(CUSTOM_DIR, 'admin.html'));
 
-    // --- assets statiques -----------------------------------------------------
-    if (p.startsWith('/assets/') || p.startsWith('/static/') || p === '/favicon.ico') {
+    // --- assets statiques (public/) -------------------------------------------
+    if (p.startsWith('/assets/') || p.startsWith('/static/') || p.startsWith('/styles/') || p.startsWith('/js/') || p.startsWith('/img/') || p === '/favicon.ico') {
       if (p.includes('\0')) return send(res, 400, 'Bad request');
-      const rootDir = p === '/favicon.ico' ? PUBLIC : path.join(PUBLIC, p.startsWith('/assets/') ? 'assets' : 'static');
+      const rootDir = p === '/favicon.ico' ? PUBLIC : PUBLIC;
       const fp = path.resolve(PUBLIC, '.' + p);
-      const allowed = p === '/favicon.ico' ? fp === path.join(PUBLIC, 'favicon.ico') : fp.startsWith(rootDir + path.sep);
+      const allowed = p === '/favicon.ico' ? fp === path.join(PUBLIC, 'favicon.ico') : fp.startsWith(PUBLIC + path.sep);
       if (!allowed) return send(res, 403, 'Forbidden');
       return serveFile(res, fp);
     }

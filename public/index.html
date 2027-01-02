@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+  <meta name="theme-color" content="#08060f"/>
+  <title>LinkDrop — Envoyer des fichiers, partager un lien</title>
+  <meta name="description" content="Envoyez des fichiers lourds (jusqu'à 100 Go), importez un transfert depuis sept services et partagez un seul lien protégé par mot de passe et date d'expiration. Aucun compte pour télécharger."/>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles/main.css"/>
+  <link rel="icon" href="/img/logo.png"/>
+</head>
+<body>
+  <a href="#main" class="skip-link">Aller au contenu principal</a>
+
+  <header class="site-header" id="header">
+    <div class="header-inner container">
+      <a class="brand" href="/" aria-label="LinkDrop — Accueil">
+        <svg viewBox="0 0 40 40" class="brand-mark" aria-hidden="true">
+          <defs>
+            <linearGradient id="ldGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#8B5CF6"/>
+              <stop offset="100%" stop-color="#D946EF"/>
+            </linearGradient>
+          </defs>
+          <rect x="1" y="1" width="38" height="38" rx="11" fill="url(#ldGrad)"/>
+          <path d="M20 9.5c-3.9 0-7 3.1-7 7v2.2h3.4V16.5a3.6 3.6 0 1 1 7.2 0v2.2H27v-2.2c0-3.9-3.1-7-7-7Z" fill="#fff" opacity="0.92"/>
+          <path d="M13.6 19.4h12.8c1 0 1.8.8 1.8 1.8v6.9c0 1-.8 1.8-1.8 1.8H13.6c-1 0-1.8-.8-1.8-1.8v-6.9c0-1 .8-1.8 1.8-1.8Z" fill="#fff"/>
+          <path d="M20 22.4v4.6" stroke="#8B5CF6" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <span class="brand-text">LINKDROP<span class="brand-accent"> FILES</span></span>
+      </a>
+
+      <nav class="nav-links" aria-label="Navigation principale">
+        <a href="/" class="nav-link active" data-route="home">Accueil</a>
+        <a href="/browse" class="nav-link" data-route="browse">Transferts publics</a>
+        <a href="/import" class="nav-link" data-route="import">Importer un lien</a>
+        <a href="/chat" class="nav-link" data-route="chat">Chat public</a>
+        <a href="/studio" class="nav-link" data-route="studio">IA Studio</a>
+        <a href="/login" class="nav-link btn btn-outline" data-route="login">Se connecter</a>
+      </nav>
+
+      <button class="nav-toggle" id="nav-toggle" aria-label="Menu" aria-expanded="false" aria-controls="nav-menu">
+        <span class="nav-toggle-bar"></span>
+        <span class="nav-toggle-bar"></span>
+        <span class="nav-toggle-bar"></span>
+      </button>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- Hero -->
+    <section class="hero" id="home">
+      <div class="hero-bg"></div>
+      <div class="container hero-inner">
+        <div class="hero-content">
+          <span class="badge">Jusqu'à 100 Go par fichier · Gratuit</span>
+          <h1>Envoyez des fichiers.<br/><span class="brand-accent">Partagez un lien.</span></h1>
+          <p class="hero-lead">Importez un transfert depuis SwissTransfer, MediaFire, Pixeldrain, WeTransfer, TransferNow, Wormhole ou BiteBlob. Verrouillez avec un mot de passe, une date d'expiration et une limite de téléchargement. Aucun compte requis pour télécharger.</p>
+          <div class="hero-actions">
+            <button class="btn btn-primary btn-lg" id="open-upload">Envoyer des fichiers</button>
+            <a href="/import" class="btn btn-ghost btn-lg">Importer un transfert</a>
+          </div>
+          <div class="hero-chip-list">
+            <span class="chip">SwissTransfer</span>
+            <span class="chip">MediaFire</span>
+            <span class="chip">Pixeldrain</span>
+            <span class="chip">WeTransfer</span>
+            <span class="chip">TransferNow</span>
+            <span class="chip">Wormhole</span>
+            <span class="chip">BiteBlob</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Upload widget (présent sur la page d'accueil) -->
+    <section class="upload-section" id="upload">
+      <div class="container">
+        <div class="upload-card">
+          <div class="upload-tabs" role="tablist" aria-label="Mode d'envoi">
+            <button class="tab active" role="tab" aria-selected="true">Fichiers locaux</button>
+            <button class="tab" role="tab" aria-selected="false">URL / Import</button>
+          </div>
+          <div class="tab-panel active">
+            <div class="dropzone" id="dropzone">
+              <div class="dz-icon" aria-hidden="true">
+                <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
+              </div>
+              <p class="dz-title">Déposez vos fichiers ici</p>
+              <p class="dz-hint">N'importe quel type : photos, vidéo, archives, documents.</p>
+              <button class="btn btn-primary dz-browse">Choisir des fichiers</button>
+              <input type="file" id="file-input" multiple hidden/>
+            </div>
+            <div class="upload-meta" id="upload-meta" hidden>
+              <div class="form-row">
+                <label class="field">
+                  <span class="field-label">Mot de passe (optionnel)</span>
+                  <input type="password" id="up-password" placeholder="••••••"/>
+                </label>
+                <label class="field">
+                  <span class="field-label">Expiration (jours)</span>
+                  <input type="number" id="up-expire" value="7" min="1" max="365"/>
+                </label>
+                <label class="field">
+                  <span class="field-label">Limite de téléchargements</span>
+                  <input type="number" id="up-limit" value="0" min="0" placeholder="0 = illimité"/>
+                </label>
+              </div>
+              <div class="upload-actions">
+                <button class="btn btn-primary btn-lg" id="btn-create" disabled>Créer le transfert</button>
+                <button class="btn btn-ghost" id="btn-clear" hidden>Effacer</button>
+              </div>
+              <div id="upload-progress" class="upload-progress" hidden>
+                <div class="progress-bar"><div class="progress-fill"></div></div>
+                <span class="progress-text">Préparation…</span>
+              </div>
+            </div>
+          </div>
+          <div class="tab-panel" hidden>
+            <div class="form-row">
+              <label class="field">
+                <span class="field-label">Lien du transfert à importer</span>
+                <input type="url" id="up-url" placeholder="https://..."/>
+              </label>
+            </div>
+            <button class="btn btn-primary" id="btn-import">Importer ce transfert</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Transfert créé (résultat) -->
+    <section class="result-section" id="result" hidden>
+      <div class="container">
+        <div class="result-card">
+          <h2>Transfert créé</h2>
+          <div class="result-link">
+            <input type="text" id="result-url" readonly/>
+            <button class="btn btn-primary" id="btn-copy">Copier le lien</button>
+          </div>
+          <div class="result-meta">
+            <span class="meta-pill" id="result-size">—</span>
+            <span class="meta-pill" id="result-files">— fichier(s)</span>
+            <span class="meta-pill" id="result-expire">—</span>
+          </div>
+          <div class="result-actions">
+            <button class="btn btn-ghost" id="btn-new">Nouveau transfert</button>
+            <a href="/browse" class="btn btn-ghost">Voir les transferts publics</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section class="features" id="features">
+      <div class="container">
+        <h2 class="section-title">Conçu pour les fichiers trop lourds pour une boîte de réception</h2>
+        <div class="feature-grid">
+          <div class="feature-card">
+            <div class="feature-icon">📦</div>
+            <h3>Gros fichiers, un seul lien</h3>
+            <p>Jusqu'à 100 Go par fichier, tout type accepté. Stocké proprement, chaque téléchargement est servi par LinkDrop.</p>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon">🔗</div>
+            <h3>Import depuis 7 services</h3>
+            <p>SwissTransfer, MediaFire, Pixeldrain, WeTransfer, TransferNow, Wormhole et BiteBlob.</p>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon">🔒</div>
+            <h3>Mot de passe et expiration</h3>
+            <p>Verrouillez un transfert, fixez une date d'expiration et limitez le nombre de téléchargements.</p>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon">📱</div>
+            <h3>QR code et partage</h3>
+            <p>Chaque transfert dispose d'un QR code et d'un bouton de partage natif.</p>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon">📊</div>
+            <h3>Statistiques honnêtes</h3>
+            <p>Vues et téléchargements comptés à partir de requêtes réelles. Jamais de chiffres simulés.</p>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon">🤖</div>
+            <h3>IA Studio</h3>
+            <p>Chatbot sans compte, conversations temporaires, historique protégé. Clé IA côté serveur uniquement.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Steps -->
+    <section class="steps">
+      <div class="container">
+        <h2 class="section-title">Trois étapes, un lien</h2>
+        <div class="step-list">
+          <div class="step">
+            <span class="step-num">01</span>
+            <div>
+              <h3>Ajouter des fichiers</h3>
+              <p>Uploadez depuis votre ordinateur ou téléphone, ou collez un lien d'un autre service de transfert.</p>
+            </div>
+          </div>
+          <div class="step">
+            <span class="step-num">02</span>
+            <div>
+              <h3>Définir les règles</h3>
+              <p>Public ou privé, mot de passe optionnel, date d'expiration, limite de téléchargements.</p>
+            </div>
+          </div>
+          <div class="step">
+            <span class="step-num">03</span>
+            <div>
+              <h3>Partager le lien</h3>
+              <p>Copiez-le, montrez le QR code ou envoyez-le via la feuille de partage. Aucun compte pour télécharger.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <div class="footer-mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40">
+            <rect x="1" y="1" width="38" height="38" rx="11" fill="url(#footerGrad)"/>
+            <path d="M20 9.5c-3.9 0-7 3.1-7 7v2.2h3.4V16.5a3.6 3.6 0 1 1 7.2 0v2.2H27v-2.2c0-3.9-3.1-7-7-7Z" fill="#fff" opacity="0.92"/>
+            <path d="M13.6 19.4h12.8c1 0 1.8.8 1.8 1.8v6.9c0 1-.8 1.8-1.8 1.8H13.6c-1 0-1.8-.8-1.8-1.8v-6.9c0-1 .8-1.8 1.8-1.8Z" fill="#fff"/>
+            <path d="M20 22.4v4.6" stroke="#8B5CF6" stroke-width="2" stroke-linecap="round"/>
+            <defs>
+              <linearGradient id="footerGrad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#8B5CF6"/>
+                <stop offset="100%" stop-color="#D946EF"/>
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <div class="footer-name">LINKDROP<span class="brand-accent"> FILES</span></div>
+        <p class="footer-desc">Plateforme de partage de fichiers lourds et de liens courts. Uploadez, importez, partagez et contrôlez qui télécharge quoi.</p>
+      </div>
+      <div class="footer-col">
+        <p class="footer-title">Produit</p>
+        <ul class="footer-list">
+          <li><a href="/">Envoyer des fichiers</a></li>
+          <li><a href="/browse">Transferts publics</a></li>
+          <li><a href="/import">Importer un lien</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <p class="footer-title">Communauté</p>
+        <ul class="footer-list">
+          <li><a href="/chat">Chat public</a></li>
+          <li><a href="/studio">IA Studio</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <p class="footer-title">Sources supportées</p>
+        <ul class="footer-list src-list">
+          <li>SwissTransfer</li><li>MediaFire</li><li>Pixeldrain</li><li>WeTransfer</li>
+          <li>TransferNow</li><li>Wormhole</li><li>BiteBlob</li>
+        </ul>
+      </div>
+    </div>
+    <div class="container footer-bottom">
+      <p>© 2026 LinkDrop Files. Tous droits réservés.</p>
+      <p>Les fichiers sont stockés en privé et servis via des liens de téléchargement signés.</p>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
